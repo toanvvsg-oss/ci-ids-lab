@@ -1,0 +1,147 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: falco
+  namespace: ci-ids
+  labels:
+    app.kubernetes.io/name: falco
+    app.kubernetes.io/part-of: ci-ids-lab
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: falco-ci-ids
+  labels:
+    app.kubernetes.io/name: falco
+    app.kubernetes.io/part-of: ci-ids-lab
+rules:
+  - nonResourceURLs:
+      - /version
+      - /healthz
+    verbs:
+      - get
+  - apiGroups: [""]
+    resources:
+      - namespaces
+      - services
+      - pods
+      - replicationcontrollers
+      - nodes
+    verbs:
+      - get
+      - list
+      - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: falco-ci-ids
+  labels:
+    app.kubernetes.io/name: falco
+    app.kubernetes.io/part-of: ci-ids-lab
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: falco-ci-ids
+subjects:
+  - kind: ServiceAccount
+    name: falco
+    namespace: ci-ids
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: falco
+  namespace: ci-ids
+  labels:
+    app.kubernetes.io/name: falco
+    app.kubernetes.io/part-of: ci-ids-lab
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: falco
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: falco
+        app.kubernetes.io/part-of: ci-ids-lab
+    spec:
+      serviceAccountName: falco
+      hostPID: true
+      hostNetwork: false
+      tolerations:
+        - operator: Exists
+          effect: NoSchedule
+        - operator: Exists
+          effect: NoExecute
+      containers:
+        - name: falco
+          image: falcosecurity/falco:0.45.2
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            privileged: true
+          args:
+            - /usr/bin/falco
+          env:
+            - name: HOST_ROOT
+              value: /host
+            - name: FALCO_HOSTNAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          ports:
+            - containerPort: 8765
+              name: web
+              protocol: TCP
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 1000m
+              memory: 1024Mi
+          volumeMounts:
+            - mountPath: /host/run/containerd
+              name: containerd-run
+              readOnly: true
+            - mountPath: /host/var/run
+              name: var-run
+              readOnly: true
+            - mountPath: /host/proc
+              name: proc-fs
+              readOnly: true
+            - mountPath: /host/sys/kernel/tracing
+              name: sys-tracing
+              readOnly: true
+            - mountPath: /host/etc
+              name: etc-fs
+              readOnly: true
+            - mountPath: /etc/falco/config.d/99-ci-ids.yaml
+              name: falco-ci-config
+              subPath: 99-ci-ids.yaml
+              readOnly: true
+            - mountPath: /etc/falco/rules.d
+              name: falco-ci-rules
+              readOnly: true
+      volumes:
+        - name: containerd-run
+          hostPath:
+            path: /run/containerd
+        - name: var-run
+          hostPath:
+            path: /var/run
+        - name: proc-fs
+          hostPath:
+            path: /proc
+        - name: sys-tracing
+          hostPath:
+            path: /sys/kernel/tracing
+        - name: etc-fs
+          hostPath:
+            path: /etc
+        - name: falco-ci-config
+          configMap:
+            name: falco-ci-config
+        - name: falco-ci-rules
+          configMap:
+            name: falco-ci-rules

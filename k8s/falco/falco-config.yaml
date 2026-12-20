@@ -1,0 +1,29 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: falco-ci-config
+  namespace: ci-ids
+  labels:
+    app.kubernetes.io/part-of: ci-ids-lab
+data:
+  99-ci-ids.yaml: |
+    engine:
+      kind: modern_ebpf
+
+    json_output: true
+    json_include_output_fields_property: true
+    json_include_tags_property: true
+    priority: notice
+
+    http_output:
+      enabled: true
+      url: "http://ids-console.ci-ids.svc.cluster.local:8000/api/alerts/falco"
+      user_agent: "falcosecurity/falco-ci-ids"
+
+    # Disable noisy upstream rules that shadow our CI-specific rules
+    # (Falco stops at the first matching rule per syscall event).
+    rules:
+      - disable:
+          rule: "Drop and execute new binary in container"
+      - disable:
+          rule: "Fileless execution via memfd_create"

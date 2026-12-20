@@ -1,0 +1,1181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="CI IDS Guide" />
+  <meta name="theme-color" content="#0f172a" media="(prefers-color-scheme: dark)" />
+  <meta name="theme-color" content="#f8fafc" media="(prefers-color-scheme: light)" />
+  <title>CI/CD IDS Study Guide</title>
+  <style>
+    :root {
+      --bg: #f7f8fa;
+      --surface: #ffffff;
+      --surface-2: #f1f5f9;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --text-soft: #475569;
+      --text-muted: #64748b;
+      --accent: #0284c7;
+      --accent-soft: #e0f2fe;
+      --green: #15803d;
+      --green-soft: #dcfce7;
+      --amber: #b45309;
+      --amber-soft: #fef3c7;
+      --red: #b91c1c;
+      --red-soft: #fee2e2;
+      --purple: #6d28d9;
+      --purple-soft: #ede9fe;
+      --code-bg: #0f172a;
+      --code-text: #e2e8f0;
+      --shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 4px 14px rgba(15, 23, 42, 0.04);
+      --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+      --radius: 16px;
+    }
+
+    [data-theme="dark"] {
+      --bg: #0b1120;
+      --surface: #131c31;
+      --surface-2: #1c2742;
+      --border: #263350;
+      --text: #e5eaf3;
+      --text-soft: #b6c2d6;
+      --text-muted: #8494ad;
+      --accent: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.14);
+      --green: #4ade80;
+      --green-soft: rgba(74, 222, 128, 0.14);
+      --amber: #fbbf24;
+      --amber-soft: rgba(251, 191, 36, 0.14);
+      --red: #f87171;
+      --red-soft: rgba(248, 113, 113, 0.15);
+      --purple: #c084fc;
+      --purple-soft: rgba(192, 132, 252, 0.15);
+      --code-bg: #070b14;
+      --code-text: #d8e2f0;
+      --shadow: 0 1px 2px rgba(0, 0, 0, 0.35), 0 8px 24px rgba(0, 0, 0, 0.28);
+    }
+
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+
+    html { scroll-behavior: smooth; }
+
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 16px;
+      line-height: 1.65;
+      padding-bottom: calc(88px + env(safe-area-inset-bottom));
+      transition: background 0.2s ease, color 0.2s ease;
+    }
+
+    /* Progress bar */
+    .progress-track {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 3px;
+      background: transparent;
+      z-index: 60;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, var(--accent), var(--purple));
+      transition: width 0.08s linear;
+    }
+
+    /* Top bar */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: color-mix(in srgb, var(--bg) 88%, transparent);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border);
+      padding: calc(10px + env(safe-area-inset-top)) 16px 10px;
+    }
+    .header-inner {
+      max-width: 680px;
+      margin: 0 auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 999px;
+      background: var(--green);
+      box-shadow: 0 0 0 4px var(--green-soft);
+      flex: none;
+    }
+    .brand-title {
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .theme-btn {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      border-radius: 999px;
+      padding: 6px 12px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      flex: none;
+    }
+
+    /* Section chip nav */
+    .chip-nav {
+      max-width: 680px;
+      margin: 0 auto;
+      padding: 12px 16px 4px;
+      display: flex;
+      gap: 8px;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .chip-nav::-webkit-scrollbar { display: none; }
+    .chip {
+      text-decoration: none;
+      color: var(--text-soft);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      padding: 7px 13px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 600;
+      white-space: nowrap;
+      transition: all 0.15s ease;
+    }
+    .chip:active, .chip.active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    /* Main container */
+    main {
+      max-width: 680px;
+      margin: 0 auto;
+      padding: 8px 16px 24px;
+    }
+
+    /* Hero */
+    .hero {
+      padding: 18px 0 8px;
+    }
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--accent);
+      background: var(--accent-soft);
+      padding: 4px 10px;
+      border-radius: 999px;
+      margin-bottom: 10px;
+    }
+    h1 {
+      margin: 0 0 10px;
+      font-size: 28px;
+      line-height: 1.2;
+      letter-spacing: -0.025em;
+    }
+    .lead {
+      margin: 0;
+      color: var(--text-soft);
+      font-size: 16.5px;
+      line-height: 1.6;
+    }
+
+    .stat-row {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+      margin: 18px 0 6px;
+    }
+    .stat {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 12px 10px;
+      text-align: center;
+      box-shadow: var(--shadow);
+    }
+    .stat-num {
+      font-size: 20px;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      line-height: 1.2;
+    }
+    .stat-label {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+
+    /* Sections */
+    section {
+      margin-top: 28px;
+      scroll-margin-top: 68px;
+    }
+    h2 {
+      margin: 0 0 6px;
+      font-size: 21px;
+      line-height: 1.3;
+      letter-spacing: -0.02em;
+    }
+    .section-intro {
+      margin: 0 0 14px;
+      color: var(--text-soft);
+      font-size: 15px;
+    }
+
+    /* Cards */
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      box-shadow: var(--shadow);
+      margin-bottom: 12px;
+    }
+    .card h3 {
+      margin: 0 0 6px;
+      font-size: 16.5px;
+      line-height: 1.35;
+      letter-spacing: -0.01em;
+    }
+    .card p {
+      margin: 0 0 10px;
+      color: var(--text-soft);
+      font-size: 15px;
+    }
+    .card p:last-child { margin-bottom: 0; }
+
+    /* Callouts */
+    .callout {
+      border-radius: 14px;
+      padding: 13px 15px;
+      margin: 12px 0;
+      font-size: 14.5px;
+      line-height: 1.55;
+      border-left: 4px solid var(--accent);
+      background: var(--accent-soft);
+      color: var(--text);
+    }
+    .callout.warn { border-left-color: var(--amber); background: var(--amber-soft); }
+    .callout.good { border-left-color: var(--green); background: var(--green-soft); }
+    .callout.crit { border-left-color: var(--red); background: var(--red-soft); }
+
+    /* Badges */
+    .badge {
+      display: inline-block;
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      padding: 3px 8px;
+      border-radius: 999px;
+      margin-right: 6px;
+      vertical-align: middle;
+    }
+    .b-crit { background: var(--red-soft); color: var(--red); }
+    .b-warn { background: var(--amber-soft); color: var(--amber); }
+    .b-good { background: var(--green-soft); color: var(--green); }
+    .b-falco { background: var(--purple-soft); color: var(--purple); }
+    .b-proxy { background: var(--accent-soft); color: var(--accent); }
+
+    /* Inline code & code blocks */
+    code {
+      font-family: var(--mono);
+      font-size: 0.86em;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      padding: 1px 5px;
+      border-radius: 6px;
+      word-break: break-word;
+    }
+    pre {
+      margin: 10px 0 0;
+      padding: 13px 14px;
+      background: var(--code-bg);
+      color: var(--code-text);
+      border-radius: 12px;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      line-height: 1.55;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+    }
+    pre code {
+      background: none;
+      border: none;
+      padding: 0;
+      color: inherit;
+      font-size: inherit;
+      word-break: normal;
+    }
+
+    /* Compare 3-column stacked on mobile */
+    .compare-grid {
+      display: grid;
+      gap: 10px;
+    }
+    .compare-item {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px 15px;
+      box-shadow: var(--shadow);
+    }
+    .compare-item strong {
+      display: block;
+      font-size: 15px;
+      margin-bottom: 3px;
+    }
+    .compare-item span {
+      font-size: 14.5px;
+      color: var(--text-soft);
+    }
+
+    /* Architecture SVG wrapper */
+    .diagram-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px;
+      box-shadow: var(--shadow);
+    }
+    .diagram-card svg {
+      width: 100%;
+      height: auto;
+      display: block;
+    }
+    .diagram-caption {
+      font-size: 13px;
+      color: var(--text-muted);
+      margin-top: 10px;
+      text-align: center;
+    }
+
+    /* Filter pills for scenarios */
+    .filter-row {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 12px;
+      flex-wrap: wrap;
+    }
+    .filter-btn {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-soft);
+      border-radius: 999px;
+      padding: 6px 12px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .filter-btn.active {
+      background: var(--text);
+      color: var(--surface);
+      border-color: var(--text);
+    }
+
+    /* Accordions */
+    details.acc {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 15px;
+      margin-bottom: 10px;
+      box-shadow: var(--shadow);
+      overflow: hidden;
+    }
+    details.acc summary {
+      list-style: none;
+      cursor: pointer;
+      padding: 14px 16px;
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 15.5px;
+      line-height: 1.35;
+    }
+    details.acc summary::-webkit-details-marker { display: none; }
+    .chev {
+      color: var(--text-muted);
+      font-size: 14px;
+      transition: transform 0.2s ease;
+      flex: none;
+      margin-top: 2px;
+    }
+    details.acc[open] .chev { transform: rotate(90deg); }
+    .acc-body {
+      padding: 0 16px 16px;
+      border-top: 1px solid var(--border);
+      padding-top: 12px;
+      font-size: 14.5px;
+      color: var(--text-soft);
+    }
+    .acc-body p { margin: 0 0 8px; }
+    .acc-body p:last-child { margin-bottom: 0; }
+    .meta-line {
+      font-size: 12.5px;
+      color: var(--text-muted);
+      font-weight: 500;
+      margin-top: 4px;
+      display: block;
+    }
+
+    /* Steps checklist */
+    .step-item {
+      display: flex;
+      gap: 12px;
+      align-items: flex-start;
+      padding: 12px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .step-item:last-child { border-bottom: none; padding-bottom: 0; }
+    .step-item:first-child { padding-top: 0; }
+    .step-check {
+      width: 22px;
+      height: 22px;
+      margin-top: 2px;
+      accent-color: var(--green);
+      flex: none;
+      cursor: pointer;
+    }
+    .step-text strong {
+      display: block;
+      font-size: 15px;
+      margin-bottom: 2px;
+      color: var(--text);
+    }
+    .step-text span {
+      font-size: 14px;
+      color: var(--text-soft);
+    }
+    .step-item.done .step-text strong {
+      text-decoration: line-through;
+      color: var(--text-muted);
+    }
+
+    /* Quiz */
+    .quiz-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      margin-bottom: 12px;
+      box-shadow: var(--shadow);
+    }
+    .quiz-q {
+      font-weight: 700;
+      font-size: 15.5px;
+      margin: 0 0 12px;
+      line-height: 1.4;
+    }
+    .quiz-opt {
+      display: block;
+      width: 100%;
+      text-align: left;
+      padding: 11px 13px;
+      margin-bottom: 8px;
+      border-radius: 11px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      font-size: 14.5px;
+      line-height: 1.35;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .quiz-opt:last-of-type { margin-bottom: 0; }
+    .quiz-opt.correct {
+      background: var(--green-soft);
+      border-color: var(--green);
+      color: var(--text);
+      font-weight: 600;
+    }
+    .quiz-opt.wrong {
+      background: var(--red-soft);
+      border-color: var(--red);
+      color: var(--text);
+    }
+    .quiz-explain {
+      display: none;
+      margin-top: 10px;
+      font-size: 14px;
+      color: var(--text-soft);
+      background: var(--surface-2);
+      padding: 10px 12px;
+      border-radius: 10px;
+    }
+    .quiz-explain.show { display: block; }
+
+    /* Bottom quick bar */
+    .bottom-bar {
+      position: fixed;
+      bottom: 0;
+      left: 0;
+      right: 0;
+      background: color-mix(in srgb, var(--surface) 92%, transparent);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border-top: 1px solid var(--border);
+      padding: 8px 10px calc(8px + env(safe-area-inset-bottom));
+      z-index: 50;
+    }
+    .bottom-inner {
+      max-width: 680px;
+      margin: 0 auto;
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 4px;
+    }
+    .tab-link {
+      text-decoration: none;
+      color: var(--text-muted);
+      font-size: 11px;
+      font-weight: 600;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 2px;
+      padding: 4px 2px;
+      border-radius: 10px;
+    }
+    .tab-link .ico { font-size: 17px; line-height: 1.1; }
+    .tab-link.active {
+      color: var(--accent);
+      background: var(--accent-soft);
+    }
+    .footer-note {
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 13px;
+      margin-top: 28px;
+    }
+  </style>
+</head>
+<body>
+  <div class="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
+
+  <header>
+    <div class="header-inner">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <span class="brand-title">CI/CD IDS Lab Guide</span>
+      </div>
+      <button class="theme-btn" id="theme-btn" onclick="toggleTheme()">Dark</button>
+    </div>
+  </header>
+
+  <nav class="chip-nav" aria-label="Sections">
+    <a class="chip" href="#basics">Basics</a>
+    <a class="chip" href="#architecture">Architecture</a>
+    <a class="chip" href="#scenarios">7 Scenarios</a>
+    <a class="chip" href="#v2">v2 Upgrades</a>
+    <a class="chip" href="#labs">Lab Path</a>
+    <a class="chip" href="#quiz">Quick Quiz</a>
+    <a class="chip" href="#books">Books</a>
+  </nav>
+
+  <main>
+    <div class="hero">
+      <div class="eyebrow">iPhone Study Edition · v2 LGTM</div>
+      <h1>Understand CI/CD Intrusion Detection in 10 Minutes</h1>
+      <p class="lead">
+        A clean, mobile-first guide to your <strong>ci-ids-lab</strong>: how Falco eBPF, an L7 Egress Proxy, and Auto-Quarantine work together to catch compromised build runners.
+      </p>
+      <div class="stat-row">
+        <div class="stat">
+          <div class="stat-num" style="color:var(--green)">1 + 6</div>
+          <div class="stat-label">Good / Attack Cases</div>
+        </div>
+        <div class="stat">
+          <div class="stat-num" style="color:var(--purple)">7</div>
+          <div class="stat-label">Falco CI Rules</div>
+        </div>
+        <div class="stat">
+          <div class="stat-num" style="color:var(--accent)">10/10</div>
+          <div class="stat-label">Smoke Tests Pass</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- BASICS -->
+    <section id="basics">
+      <h2>1. The Core Idea</h2>
+      <p class="section-intro">Think of a CI runner as a temporary factory worker that executes untrusted code from pull requests.</p>
+
+      <div class="compare-grid">
+        <div class="compare-item">
+          <strong>🔥 Firewall — The Door Lock</strong>
+          <span>Decides which IPs and ports are allowed before a connection opens. Blind to what happens inside an allowed request.</span>
+        </div>
+        <div class="compare-item">
+          <strong>📹 IDS — The Security Camera</strong>
+          <span>Watches and alerts when something looks wrong (<strong>detect</strong> mode). Does not block traffic by itself.</span>
+        </div>
+        <div class="compare-item">
+          <strong>🛑 IPS / Quarantine — The Security Guard</strong>
+          <span>Actively stops the attack: returns <code>HTTP 403</code> in proxy <strong>block</strong> mode, or kills the compromised pod in Auto-Quarantine.</span>
+        </div>
+      </div>
+
+      <div class="callout">
+        <strong>Why use TWO sensors instead of one?</strong><br/>
+        An <strong>Egress Proxy</strong> understands HTTP payloads and secrets (DLP), but attackers can bypass it with raw TCP sockets or encrypted HTTPS.<br/>
+        <strong>Falco (eBPF)</strong> sits in the Linux kernel and sees every <code>openat</code>, <code>execve</code>, and <code>connect</code> syscall—even when the proxy is bypassed.
+      </div>
+    </section>
+
+    <!-- ARCHITECTURE -->
+    <section id="architecture">
+      <h2>2. How the Lab Fits Together</h2>
+      <p class="section-intro">Every attack flows through the runner pod and hits one or both sensors before reaching the console.</p>
+
+      <div class="diagram-card">
+        <svg viewBox="0 0 360 325" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="CI/CD IDS architecture diagram">
+          <defs>
+            <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="currentColor" opacity="0.55" />
+            </marker>
+          </defs>
+          <!-- Runner box -->
+          <rect x="30" y="10" width="300" height="62" rx="14" fill="var(--surface-2)" stroke="var(--border)" stroke-width="1.5"/>
+          <text x="180" y="34" text-anchor="middle" font-size="13" font-weight="700" fill="var(--text)">CI Runner Pod (ci-runners)</text>
+          <text x="180" y="54" text-anchor="middle" font-size="11" fill="var(--text-muted)">/secrets/deploy-token · SA token · HTTP_PROXY</text>
+
+          <!-- Arrows down to sensors -->
+          <g color="var(--purple)">
+            <line x1="105" y1="72" x2="95" y2="114" stroke="var(--purple)" stroke-width="2" marker-end="url(#arrow)"/>
+            <text x="58" y="97" font-size="10" font-weight="600" fill="var(--purple)">syscalls</text>
+          </g>
+          <g color="var(--accent)">
+            <line x1="255" y1="72" x2="265" y2="114" stroke="var(--accent)" stroke-width="2" marker-end="url(#arrow)"/>
+            <text x="271" y="97" font-size="10" font-weight="600" fill="var(--accent)">HTTP :3128</text>
+          </g>
+
+          <!-- Falco box -->
+          <rect x="14" y="118" width="156" height="68" rx="14" fill="var(--purple-soft)" stroke="var(--purple)" stroke-width="1.5"/>
+          <text x="92" y="143" text-anchor="middle" font-size="13" font-weight="700" fill="var(--text)">Falco (modern_ebpf)</text>
+          <text x="92" y="162" text-anchor="middle" font-size="10.5" fill="var(--text-soft)">Kernel sensor</text>
+          <text x="92" y="176" text-anchor="middle" font-size="10" fill="var(--text-muted)">CRITICAL + WARNING</text>
+
+          <!-- Egress Proxy box -->
+          <rect x="190" y="118" width="156" height="68" rx="14" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.5"/>
+          <text x="268" y="143" text-anchor="middle" font-size="13" font-weight="700" fill="var(--text)">Egress Proxy</text>
+          <text x="268" y="162" text-anchor="middle" font-size="10.5" fill="var(--text-soft)">Allowlist + DLP</text>
+          <text x="268" y="176" text-anchor="middle" font-size="10" fill="var(--text-muted)">Detect / Block (403)</text>
+
+          <!-- Arrows to console -->
+          <g color="var(--text-muted)">
+            <line x1="92" y1="186" x2="140" y2="226" stroke="currentColor" stroke-opacity="0.55" stroke-width="1.8" marker-end="url(#arrow)"/>
+            <line x1="268" y1="186" x2="220" y2="226" stroke="currentColor" stroke-opacity="0.55" stroke-width="1.8" marker-end="url(#arrow)"/>
+          </g>
+
+          <!-- Console box -->
+          <rect x="40" y="230" width="280" height="82" rx="14" fill="var(--surface-2)" stroke="var(--green)" stroke-width="1.8"/>
+          <text x="180" y="254" text-anchor="middle" font-size="13.5" font-weight="700" fill="var(--text)">IDS Console (ids-console)</text>
+          <text x="180" y="274" text-anchor="middle" font-size="11" fill="var(--text-soft)">Deduped Alerts · Pod IP Attribution</text>
+          <text x="180" y="294" text-anchor="middle" font-size="11" font-weight="600" fill="var(--green)">Pre-Kill Forensics + Auto-Quarantine</text>
+        </svg>
+        <div class="diagram-caption">Two independent layers feed one unified alert &amp; response console.</div>
+      </div>
+    </section>
+
+    <!-- SCENARIOS -->
+    <section id="scenarios">
+      <h2>3. The 7 Scenarios (1 Good + 6 Attacks)</h2>
+      <p class="section-intro">Tap any card to see what the runner tries to do and which sensor catches it.</p>
+
+      <div class="filter-row" role="group" aria-label="Filter scenarios">
+        <button class="filter-btn active" onclick="filterScenarios('all', this)">All (7)</button>
+        <button class="filter-btn" onclick="filterScenarios('good', this)">Baseline</button>
+        <button class="filter-btn" onclick="filterScenarios('proxy', this)">Egress DLP</button>
+        <button class="filter-btn" onclick="filterScenarios('evasion', this)">v2 Evasion</button>
+      </div>
+
+      <div id="scenario-list">
+        <details class="acc scenario-card" data-tags="good">
+          <summary>
+            <div>
+              <span class="badge b-good">Good</span>Benign CI Build
+              <span class="meta-line"><code>benign-build</code> · 0 alerts expected</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <p>Checks out code from allowlisted <code>ci-services:8000</code>, runs unit tests in <code>/workspace</code>, and uploads the build artifact.</p>
+            <p><strong>Why it matters:</strong> Every time you tune a rule, this must stay at <strong>0 alerts</strong> (zero false positives).</p>
+          </div>
+        </details>
+
+        <details class="acc scenario-card" data-tags="proxy">
+          <summary>
+            <div>
+              <span class="badge b-crit">Critical</span>Secret Exfiltration
+              <span class="meta-line"><code>attack-secret-exfil</code> · Falco + Proxy</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <p>Reads <code>/secrets/deploy-token</code> and POSTs it through <code>HTTP_PROXY</code> to <code>attacker-c2:9000</code>.</p>
+            <p><strong>Caught by:</strong> Falco (<code>CI Secret File Read</code>) + Egress Proxy (<code>SECRET_EXFIL_DLP</code> + <code>UNALLOWLISTED_DOMAIN</code>).</p>
+            <p><strong>In Block (IPS) mode:</strong> Returns <code>HTTP 403</code> and attacker captures 0 loot.</p>
+          </div>
+        </details>
+
+        <details class="acc scenario-card" data-tags="falco">
+          <summary>
+            <div>
+              <span class="badge b-crit">Critical</span>Reverse Shell / Proxy Bypass
+              <span class="meta-line"><code>attack-reverse-shell</code> · Falco only</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <p>Ignores <code>HTTP_PROXY</code> completely and opens a raw TCP socket directly to <code>attacker-c2:4444</code>.</p>
+            <p><strong>Why it matters:</strong> Egress Proxy sees <strong>0 requests</strong>. Falco catches it at the kernel syscall level (<code>CI Direct Outbound Proxy Bypass</code>).</p>
+          </div>
+        </details>
+
+        <details class="acc scenario-card" data-tags="proxy">
+          <summary>
+            <div>
+              <span class="badge b-crit">Critical</span>Dropper &amp; /tmp Execution
+              <span class="meta-line"><code>attack-dropper-exec</code> · Falco + Proxy</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <p>Downloads <code>payload.sh</code> from <code>attacker-c2</code>, stages a binary in <code>/tmp/stage-helper</code>, and executes it.</p>
+            <p><strong>Hardened defense:</strong> Setting <code>readOnlyRootFilesystem: true</code> blocks writing to <code>/tmp</code> (though see <code>memfd_create</code> below!).</p>
+          </div>
+        </details>
+
+        <details class="acc scenario-card" data-tags="falco">
+          <summary>
+            <div>
+              <span class="badge b-crit">Critical</span>K8s ServiceAccount Recon
+              <span class="meta-line"><code>attack-k8s-recon</code> · Falco</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <p>Reads the mounted Kubernetes SA token and queries the Kubernetes API directly to list pods.</p>
+            <p><strong>Hardened fix:</strong> <code>automountServiceAccountToken: false</code> removes the token from the pod entirely.</p>
+          </div>
+        </details>
+
+        <details class="acc scenario-card" data-tags="proxy evasion" open>
+          <summary>
+            <div>
+              <span class="badge b-crit">Critical</span>Allowlisted Base64 Smuggling
+              <span class="meta-line"><code>attack-obfuscated-exfil</code> · NEW in v2</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <p>Reads the secret with <strong>Python</strong> (not <code>cat</code>), Base64-encodes it, and POSTs it to the <strong>allowlisted</strong> <code>ci-services:8000/artifacts/upload</code> endpoint.</p>
+            <p><strong>Caught by:</strong> Falco syscall rule (beats matching only <code>cat</code>) + upgraded Egress Proxy DLP (<code>ENCODED_SECRET_EXFIL_DLP</code>) with pod attribution.</p>
+          </div>
+        </details>
+
+        <details class="acc scenario-card" data-tags="evasion" open>
+          <summary>
+            <div>
+              <span class="badge b-warn">Warning</span><span class="badge b-crit">Critical</span>Fileless memfd + Socket Recon
+              <span class="meta-line"><code>attack-fileless-memfd</code> · NEW in v2</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <p><strong>Phase 1 (WARNING):</strong> Probes <code>/var/run/docker.sock</code> and <code>containerd.sock</code> — logs an alert without killing the pod.</p>
+            <p><strong>Phase 2 (CRITICAL):</strong> Copies <code>/usr/bin/id</code> into <code>os.memfd_create()</code> and executes it from memory — <strong>bypasses <code>readOnlyRootFilesystem: true</code></strong> and <code>/tmp/*</code> rules!</p>
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <!-- V2 UPGRADES -->
+    <section id="v2">
+      <h2>4. What We Fixed in v2</h2>
+      <p class="section-intro">Real gaps Carbon found during review and how we closed them.</p>
+
+      <div class="card">
+        <h3><span class="badge b-falco">Falco</span>Closed the <code>:8000</code> Bypass Loophole</h3>
+        <p>Previously, <code>CI Direct Outbound Proxy Bypass</code> ignored port <code>8000</code>. A runner using <code>--noproxy '*'</code> could talk straight to <code>ids-console:8000</code> or <code>ci-services:8000</code> undetected. Now only <code>:53</code> (DNS) and <code>:3128</code> (proxy) are exempt.</p>
+      </div>
+
+      <div class="card">
+        <h3><span class="badge b-falco">Falco</span>Two Real-World Tuning Lessons</h3>
+        <p><strong>1. False positive fixed:</strong> <code>kind</code>/containerd runs <code>mount -o ro,bind /run/containerd/io.containerd.runtime.v2.task/...</code> at pod start. We excluded that exact pattern so <code>benign-build</code> stays at 0 alerts.</p>
+        <p><strong>2. Rule shadowing fixed:</strong> Falco stops at the first matching rule. Disabling upstream <code>Fileless execution via memfd_create</code> lets our <code>ci_ids</code>-tagged rule fire.</p>
+      </div>
+
+      <div class="card">
+        <h3><span class="badge b-proxy">Proxy</span>Encoded DLP + Chunked Body Decoding</h3>
+        <p><code>egress-proxy</code> now decodes <code>Transfer-Encoding: chunked</code> bodies before scanning, and inspects plaintext, URL-decoded (<code>unquote</code> + <code>unquote_plus</code>), and Base64 tokens—including <code>token=&lt;b64&gt;&amp;...</code> form params and <code>/uploads/&lt;b64&gt;</code> paths.</p>
+      </div>
+
+      <div class="card">
+        <h3><span class="badge b-good">SOC</span>Pre-Kill Forensics + Smarter Attribution</h3>
+        <p>Before Auto-Quarantine deletes a pod, it snapshots pod IP, phase, image, and stdout logs—and serves that snapshot even if <code>GET /log</code> returns non-200 during teardown. Egress alerts now resolve <code>source_ip → pod</code> preferring <code>Running</code> pods, and duplicate alerts within 10s collapse into an <code>xN</code> counter.</p>
+      </div>
+
+      <div class="callout warn">
+        <strong>Still worth knowing (TLS reality):</strong> <code>egress-proxy</code> enforces domain allowlists on HTTPS <code>CONNECT</code> tunnels, but cannot read encrypted payloads without TLS interception. That's why kernel eBPF sensors (Falco) remain mandatory in production.
+      </div>
+    </section>
+
+    <!-- LAB PATH -->
+    <section id="labs">
+      <h2>5. Study Checklist (Labs 00–06)</h2>
+      <p class="section-intro">Progress is saved locally on your iPhone.</p>
+
+      <div class="card" id="checklist">
+        <div class="step-item">
+          <input type="checkbox" class="step-check" data-id="lab0" />
+          <div class="step-text">
+            <strong>Lab 00 — Fundamentals</strong>
+            <span>IDS vs IPS vs Firewall, syscalls &amp; eBPF, why two sensors beat one.</span>
+          </div>
+        </div>
+        <div class="step-item">
+          <input type="checkbox" class="step-check" data-id="lab1" />
+          <div class="step-text">
+            <strong>Lab 01 — Baseline (<code>benign-build</code>)</strong>
+            <span>Deploy cluster, verify Falco eBPF, confirm 0 false positives.</span>
+          </div>
+        </div>
+        <div class="step-item">
+          <input type="checkbox" class="step-check" data-id="lab2" />
+          <div class="step-text">
+            <strong>Lab 02 — Secret Exfil (Detect vs Block)</strong>
+            <span>Compare IDS mode (loot captured) vs IPS mode (<code>HTTP 403</code>, 0 loot).</span>
+          </div>
+        </div>
+        <div class="step-item">
+          <input type="checkbox" class="step-check" data-id="lab3" />
+          <div class="step-text">
+            <strong>Lab 03 — Proxy Bypass &amp; eBPF</strong>
+            <span>Run reverse shell, <code>/tmp</code> dropper, and K8s SA recon.</span>
+          </div>
+        </div>
+        <div class="step-item">
+          <input type="checkbox" class="step-check" data-id="lab4" />
+          <div class="step-text">
+            <strong>Lab 04 — Rule Engineering &amp; Tuning</strong>
+            <span>Write a custom Falco rule, reload, and eliminate false positives.</span>
+          </div>
+        </div>
+        <div class="step-item">
+          <input type="checkbox" class="step-check" data-id="lab5" />
+          <div class="step-text">
+            <strong>Lab 05 — Auto-Quarantine &amp; Hardening</strong>
+            <span>Enable pod auto-kill, test <code>HARDENED=1</code>, learn Cilium/Calico NetworkPolicy.</span>
+          </div>
+        </div>
+        <div class="step-item">
+          <input type="checkbox" class="step-check" data-id="lab6" />
+          <div class="step-text">
+            <strong>Lab 06 — Evasion &amp; Pre-Kill Forensics</strong>
+            <span>Base64 smuggling, fileless <code>memfd_create</code>, severity tiers, forensic snapshots.</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Quick Commands (when back at your PC)</h3>
+        <pre><code>cd ~/Work/platform-engineering/ci-ids-lab
+make status          # check pods &amp; health
+make smoke-test      # verify all 10 checks
+make run-job JOB=attack-fileless-memfd HARDENED=1</code></pre>
+      </div>
+    </section>
+
+    <!-- QUIZ -->
+    <section id="quiz">
+      <h2>6. Quick Self-Check</h2>
+      <p class="section-intro">Tap an answer to test what stuck.</p>
+
+      <div class="quiz-card" data-answer="1">
+        <p class="quiz-q">1. Why does <code>attack-reverse-shell</code> evade the Egress Proxy?</p>
+        <button class="quiz-opt" onclick="answer(this, 0)">It Base64-encodes the secret payload.</button>
+        <button class="quiz-opt" onclick="answer(this, 1)">It opens a raw TCP socket directly, ignoring <code>HTTP_PROXY</code>.</button>
+        <button class="quiz-opt" onclick="answer(this, 2)">It uses port 8000 which is allowlisted.</button>
+        <div class="quiz-explain">Correct! Application-level <code>HTTP_PROXY</code> settings are voluntary. A compromised process can open a raw TCP socket directly—only a kernel sensor (Falco) or enforcing CNI catches it.</div>
+      </div>
+
+      <div class="quiz-card" data-answer="2">
+        <p class="quiz-q">2. Which attack still executes even with <code>readOnlyRootFilesystem: true</code>?</p>
+        <button class="quiz-opt" onclick="answer(this, 0)"><code>attack-dropper-exec</code> writing to <code>/tmp/stage-helper</code></button>
+        <button class="quiz-opt" onclick="answer(this, 1)"><code>attack-k8s-recon</code> reading the SA token</button>
+        <button class="quiz-opt" onclick="answer(this, 2)"><code>attack-fileless-memfd</code> using <code>os.memfd_create()</code></button>
+        <div class="quiz-explain">Correct! <code>memfd_create()</code> creates an anonymous file in RAM, so it never touches the read-only disk. Falco catches it via <code>proc.is_exe_from_memfd</code> / <code>memfd:</code>.</div>
+      </div>
+
+      <div class="quiz-card" data-answer="0">
+        <p class="quiz-q">3. Why did our custom <code>memfd</code> rule not fire at first in live testing?</p>
+        <button class="quiz-opt" onclick="answer(this, 0)">An upstream Falco rule matched the same event first and shadowed it.</button>
+        <button class="quiz-opt" onclick="answer(this, 1)">Python cannot call <code>memfd_create</code> in Linux containers.</button>
+        <button class="quiz-opt" onclick="answer(this, 2)">The Egress Proxy blocked the syscall.</button>
+        <div class="quiz-explain">Correct! Falco stops at the first matching rule per syscall event. Disabling upstream <code>Fileless execution via memfd_create</code> allowed our <code>ci_ids</code>-tagged rule to fire.</div>
+      </div>
+
+      <div class="quiz-card" data-answer="1">
+        <p class="quiz-q">4. What does <code>ids-console</code> do right before Auto-Quarantine deletes a pod?</p>
+        <button class="quiz-opt" onclick="answer(this, 0)">It patches a label to pause networking under <code>kindnet</code>.</button>
+        <button class="quiz-opt" onclick="answer(this, 1)">It captures a forensic snapshot (IP, phase, image, stdout logs).</button>
+        <button class="quiz-opt" onclick="answer(this, 2)">It rotates the Kubernetes ServiceAccount token.</button>
+        <div class="quiz-explain">Correct! Immediate deletion used to erase pod logs before analysts could inspect them. The cached snapshot stays available even after teardown.</div>
+      </div>
+    </section>
+
+    <!-- BOOKS -->
+    <section id="books">
+      <h2>7. Books to Master This</h2>
+      <p class="section-intro">Curated reading path with rough retail prices (USD), length, and why each pairs with <strong>ci-ids-lab</strong>.</p>
+
+      <div class="callout good">
+        <strong>Best value tip:</strong> Every title below (including Packt's <em>Practical Threat Detection Engineering</em>) is on <strong>O'Reilly Learning (~$49/mo or $499/yr)</strong>—cheaper than buying even one print book per month.
+      </div>
+
+      <div class="filter-row" role="group" aria-label="Filter books">
+        <button class="filter-btn active" onclick="filterBooks('all', this)">All (6)</button>
+        <button class="filter-btn" onclick="filterBooks('start', this)">Start Here</button>
+        <button class="filter-btn" onclick="filterBooks('kernel', this)">Kernel / eBPF</button>
+        <button class="filter-btn" onclick="filterBooks('soc', this)">Supply Chain &amp; SOC</button>
+      </div>
+
+      <div id="book-list">
+        <details class="acc book-card" data-tags="start" open>
+          <summary>
+            <div>
+              <span class="badge b-good">#1 Start</span>Container Security
+              <span class="meta-line">Liz Rice · ~$40–60 · O'Reilly (2nd Ed. adds eBPF) · Beginner–Int</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <p><strong>Summary:</strong> Explains how containers actually work under the hood—namespaces, cgroups, Linux capabilities, seccomp, and system calls—and how attackers escape them.</p>
+            <p><strong>Pairs with:</strong> Lab 05 (<code>HARDENED=1</code>, dropping caps, <code>readOnlyRootFilesystem</code>).</p>
+            <p><strong>Pick it if:</strong> You want the fastest, clearest foundation before touching eBPF or Falco rules.</p>
+          </div>
+        </details>
+
+        <details class="acc book-card" data-tags="start soc" open>
+          <summary>
+            <div>
+              <span class="badge b-falco">#2 Lab Match</span>Practical Cloud Native Security with Falco
+              <span class="meta-line">Loris Degioanni &amp; Leonardo Grasso · ~$57 eBook / ~$66 print · 224 pp · Int</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <p><strong>Summary:</strong> Written by Falco's creators—covers architecture, writing/tuning detection rules, K8s metadata enrichment, and automated response.</p>
+            <p><strong>Pairs with:</strong> Almost 1:1 with the entire <strong>ci-ids-lab</strong> (especially Lab 04 &amp; Lab 06).</p>
+            <p><strong>Pick it if:</strong> You only buy one book and want it to directly mirror this lab.</p>
+          </div>
+        </details>
+
+        <details class="acc book-card" data-tags="kernel">
+          <summary>
+            <div>
+              <span class="badge b-proxy">#3 Deep</span>Learning eBPF
+              <span class="meta-line">Liz Rice · ~$35–55 · O'Reilly (2023) · Intermediate</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <p><strong>Summary:</strong> Practical guide to writing eBPF programs, CO-RE, and ring buffers to observe and secure Linux kernels without modifying them.</p>
+            <p><strong>Pairs with:</strong> Understanding how Falco's <code>modern_ebpf</code> driver works under the hood.</p>
+            <p><strong>Pick it if:</strong> You want to move beyond using Falco to understanding or building eBPF tools.</p>
+          </div>
+        </details>
+
+        <details class="acc book-card" data-tags="start soc">
+          <summary>
+            <div>
+              <span class="badge b-crit">#4 Red Team</span>Hacking Kubernetes
+              <span class="meta-line">Andrew Martin &amp; Michael Hausenblas · ~$66 list · 311 pp · Int–Adv</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <p><strong>Summary:</strong> Threat-driven tour of real K8s attacks: ServiceAccount abuse, RBAC escalation, lateral movement, supply-chain attacks, and runtime breakouts.</p>
+            <p><strong>Pairs with:</strong> <code>attack-k8s-recon</code>, <code>attack-fileless-memfd</code>, and blast-radius thinking.</p>
+            <p><strong>Pick it if:</strong> You learn best by thinking like the attacker first, then defending.</p>
+          </div>
+        </details>
+
+        <details class="acc book-card" data-tags="soc">
+          <summary>
+            <div>
+              <span class="badge b-warn">#5 CI/CD</span>Software Supply Chain Security
+              <span class="meta-line">Cassie Crossley · O'Reilly · Intermediate</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <p><strong>Summary:</strong> End-to-end guide to securing build runners, dependencies, artifacts, signing, SBOMs, and secrets across the software delivery pipeline.</p>
+            <p><strong>Pairs with:</strong> Why runner isolation, allowlists, and DLP matter in production CI.</p>
+            <p><strong>Pick it if:</strong> You're designing real CI/CD security posture at work (not just runtime sensors).</p>
+          </div>
+        </details>
+
+        <details class="acc book-card" data-tags="soc">
+          <summary>
+            <div>
+              <span class="badge b-falco">#6 Tuning</span>Practical Threat Detection Engineering
+              <span class="meta-line">Megan Roddie, Jason Deyalsingh &amp; Gary J. Katz · Packt · Intermediate</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <p><strong>Summary:</strong> Hands-on playbook for designing, testing, and measuring detections using MITRE ATT&amp;CK—reducing false positives and alert fatigue.</p>
+            <p><strong>Pairs with:</strong> <code>benign-build</code> 0-alert baseline, <code>WARNING</code> vs <code>CRITICAL</code> tiers, and smoke tests.</p>
+            <p><strong>Pick it if:</strong> You want to treat detection rules like tested software engineering.</p>
+          </div>
+        </details>
+      </div>
+
+      <div class="card">
+        <h3>Fastest Decision Guide</h3>
+        <p><strong>Short on time?</strong> Read <em>Container Security</em> → <em>Practical Cloud Native Security with Falco</em>.</p>
+        <p><strong>Want attacker mindset?</strong> Add <em>Hacking Kubernetes</em>.</p>
+        <p><strong>Want kernel mastery?</strong> Add <em>Learning eBPF</em>.</p>
+      </div>
+    </section>
+
+    <div class="footer-note">
+      Served privately over your Tailscale network · Add to iPhone Home Screen for app-like reading.
+    </div>
+  </main>
+
+  <nav class="bottom-bar" aria-label="Bottom navigation">
+    <div class="bottom-inner">
+      <a class="tab-link" href="#basics"><span class="ico">💡</span><span>Basics</span></a>
+      <a class="tab-link" href="#architecture"><span class="ico">🧩</span><span>Map</span></a>
+      <a class="tab-link" href="#scenarios"><span class="ico">🛡️</span><span>Cases</span></a>
+      <a class="tab-link" href="#labs"><span class="ico">✅</span><span>Labs</span></a>
+      <a class="tab-link" href="#quiz"><span class="ico">🧠</span><span>Quiz</span></a>
+    </div>
+  </nav>
+
+  <script>
+    // Theme (respects iOS prefers-color-scheme, remembers manual toggle)
+    const root = document.documentElement;
+    const themeBtn = document.getElementById("theme-btn");
+    function applyTheme(t) {
+      root.setAttribute("data-theme", t);
+      themeBtn.textContent = t === "dark" ? "Light" : "Dark";
+    }
+    const savedTheme = localStorage.getItem("ci-ids-theme");
+    const systemDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+    applyTheme(savedTheme || (systemDark ? "dark" : "light"));
+    function toggleTheme() {
+      const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      localStorage.setItem("ci-ids-theme", next);
+      applyTheme(next);
+    }
+
+    // Reading progress bar
+    const progressFill = document.getElementById("progress-fill");
+    window.addEventListener("scroll", () => {
+      const doc = document.documentElement;
+      const max = doc.scrollHeight - doc.clientHeight;
+      const pct = max > 0 ? (doc.scrollTop / max) * 100 : 0;
+      progressFill.style.width = `${Math.min(100, Math.max(0, pct))}%`;
+    }, { passive: true });
+
+    // Scenario filter
+    function filterScenarios(tag, btn) {
+      document.querySelectorAll("#scenarios .filter-btn").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      document.querySelectorAll(".scenario-card").forEach(card => {
+        const tags = (card.dataset.tags || "").split(" ");
+        card.style.display = (tag === "all" || tags.includes(tag)) ? "" : "none";
+      });
+    }
+
+    // Book filter
+    function filterBooks(tag, btn) {
+      document.querySelectorAll("#books .filter-btn").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      document.querySelectorAll(".book-card").forEach(card => {
+        const tags = (card.dataset.tags || "").split(" ");
+        card.style.display = (tag === "all" || tags.includes(tag)) ? "" : "none";
+      });
+    }
+
+    // Persistent checklist
+    document.querySelectorAll(".step-check").forEach(cb => {
+      const key = "ci-ids-check-" + cb.dataset.id;
+      const row = cb.closest(".step-item");
+      if (localStorage.getItem(key) === "1") {
+        cb.checked = true;
+        row.classList.add("done");
+      }
+      cb.addEventListener("change", () => {
+        localStorage.setItem(key, cb.checked ? "1" : "0");
+        row.classList.toggle("done", cb.checked);
+      });
+    });
+
+    // Quiz
+    function answer(btn, idx) {
+      const card = btn.closest(".quiz-card");
+      if (card.dataset.locked === "1") return;
+      card.dataset.locked = "1";
+      const right = Number(card.dataset.answer);
+      const opts = card.querySelectorAll(".quiz-opt");
+      opts.forEach((o, i) => {
+        if (i === right) o.classList.add("correct");
+        else if (i === idx) o.classList.add("wrong");
+      });
+      card.querySelector(".quiz-explain").classList.add("show");
+    }
+
+    // Active section highlight
+    const navLinks = document.querySelectorAll(".chip, .tab-link");
+    const sections = document.querySelectorAll("main section");
+    const obs = new IntersectionObserver((entries) => {
+      entries.forEach(entry => {
+        if (entry.isIntersecting) {
+          const id = "#" + entry.target.id;
+          navLinks.forEach(l => l.classList.toggle("active", l.getAttribute("href") === id));
+        }
+      });
+    }, { rootMargin: "-20% 0px -65% 0px" });
+    sections.forEach(s => obs.observe(s));
+  </script>
+</body>
+</html>

@@ -1,0 +1,31 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ci-ids
+  labels:
+    app.kubernetes.io/part-of: ci-ids-lab
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ci-system
+  labels:
+    app.kubernetes.io/part-of: ci-ids-lab
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ci-runners
+  labels:
+    app.kubernetes.io/part-of: ci-ids-lab
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ci-build-secrets
+  namespace: ci-runners
+  labels:
+    app.kubernetes.io/part-of: ci-ids-lab
+type: Opaque
+stringData:
+  deploy-token: "ci_prod_secret_9f8e7d6c5b4a3210"

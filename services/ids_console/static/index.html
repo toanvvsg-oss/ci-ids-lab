@@ -1,0 +1,442 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CI/CD IDS Glass-Box Console</title>
+  <style>
+    :root {
+      --bg: #0b101b;
+      --panel: #131b2c;
+      --panel-alt: #182238;
+      --border: #25334d;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --purple: #a855f7;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      line-height: 1.45;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 16px 24px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+    header h1 { margin: 0; font-size: 1.15rem; letter-spacing: 0.02em; }
+    .subtitle { color: var(--muted); font-size: 0.85rem; }
+    .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      font-size: 0.82rem;
+    }
+    button {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+      color: var(--text);
+      padding: 7px 12px;
+      border-radius: 6px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    button:hover { border-color: var(--accent); background: #1e2c47; }
+    button.primary { background: #0369a1; border-color: #0284c7; }
+    button.primary:hover { background: #0284c7; }
+    button.danger { background: #7f1d1d; border-color: #ef4444; }
+    button.danger:hover { background: #991b1b; }
+    button.active-green { background: #14532d; border-color: #22c55e; color: #bbf7d0; }
+    button.active-red { background: #7f1d1d; border-color: #ef4444; color: #fecaca; }
+    main {
+      display: grid;
+      grid-template-columns: 360px 1fr;
+      gap: 16px;
+      padding: 16px 24px 32px;
+      max-width: 1600px;
+      margin: 0 auto;
+    }
+    @media (max-width: 1080px) { main { grid-template-columns: 1fr; } }
+    .stack { display: flex; flex-direction: column; gap: 16px; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    .card-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 11px 14px;
+      background: var(--panel-alt);
+      border-bottom: 1px solid var(--border);
+      font-size: 0.88rem;
+      font-weight: 700;
+    }
+    .card-body { padding: 12px 14px; }
+    .scenario-btn {
+      width: 100%;
+      text-align: left;
+      padding: 10px 12px;
+      margin-bottom: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .scenario-btn:last-child { margin-bottom: 0; }
+    .scenario-title { font-size: 0.86rem; font-weight: 700; }
+    .scenario-desc { font-size: 0.76rem; color: var(--muted); font-weight: 400; }
+    .badge {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 4px;
+      font-size: 0.72rem;
+      font-weight: 700;
+      font-family: var(--mono);
+      text-transform: uppercase;
+    }
+    .b-critical { background: rgba(239, 68, 68, 0.2); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.4); }
+    .b-warning { background: rgba(245, 158, 11, 0.2); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.4); }
+    .b-falco { background: rgba(168, 85, 247, 0.2); color: #d8b4fe; border: 1px solid rgba(168, 85, 247, 0.4); }
+    .b-egress { background: rgba(56, 189, 248, 0.2); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.4); }
+    .b-ok { background: rgba(34, 197, 94, 0.18); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.35); }
+    .alert-item, .list-item {
+      border: 1px solid var(--border);
+      background: #0e1524;
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin-bottom: 8px;
+    }
+    .alert-top {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+      margin-bottom: 5px;
+    }
+    .alert-output { font-family: var(--mono); font-size: 0.78rem; color: #cbd5e1; word-break: break-word; }
+    .meta { font-family: var(--mono); font-size: 0.74rem; color: var(--muted); }
+    details summary { cursor: pointer; font-size: 0.75rem; color: var(--accent); margin-top: 6px; }
+    pre {
+      margin: 6px 0 0;
+      padding: 8px;
+      background: #070b13;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-family: var(--mono);
+      font-size: 0.73rem;
+      overflow-x: auto;
+      max-height: 220px;
+      white-space: pre-wrap;
+    }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    @media (max-width: 900px) { .grid-2 { grid-template-columns: 1fr; } }
+    .scroll-box { max-height: 390px; overflow-y: auto; }
+    label.toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 0.82rem; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>CI/CD Intrusion Detection System (IDS) Glass-Box Console</h1>
+      <div class="subtitle">Layer 1: Falco eBPF Syscall Sensor (<code>ci-runners</code>) &nbsp;|&nbsp; Layer 2: HTTP Egress Proxy IDS/IPS (<code>:3128</code>) &nbsp;|&nbsp; Active Response: Pod Auto-Quarantine</div>
+    </div>
+    <div class="controls">
+      <div class="pill">
+        <span>Egress Proxy:</span>
+        <button id="btn-mode-detect" onclick="setProxyMode('detect')">IDS (Detect)</button>
+        <button id="btn-mode-block" onclick="setProxyMode('block')">IPS (Block)</button>
+      </div>
+      <div class="pill">
+        <span>Auto-Quarantine:</span>
+        <button id="btn-quarantine" onclick="toggleQuarantine()">OFF</button>
+      </div>
+      <button onclick="clearAll()">Clear Telemetry</button>
+    </div>
+  </header>
+
+  <main>
+    <div class="stack">
+      <div class="card">
+        <div class="card-header">
+          <span>1. Launch CI Runner Job</span>
+          <label class="toggle"><input type="checkbox" id="chk-hardened" /> Hardened Pod</label>
+        </div>
+        <div class="card-body">
+          <div id="scenario-list"></div>
+          <div id="launch-status" class="meta" style="margin-top:8px;"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <span>2. CI Jobs &amp; Pod Logs (<code>ci-runners</code>)</span>
+          <button onclick="refreshAll()">Refresh</button>
+        </div>
+        <div class="card-body scroll-box" id="jobs-list">Loading...</div>
+      </div>
+    </div>
+
+    <div class="stack">
+      <div class="card">
+        <div class="card-header">
+          <span>3. Unified Security Alerts (Falco eBPF + Egress Proxy)</span>
+          <div class="controls">
+            <label class="toggle"><input type="checkbox" id="chk-ci-only" checked onchange="refreshAll()" /> CI Rules Only</label>
+            <span class="meta" id="alerts-count">0 alerts</span>
+          </div>
+        </div>
+        <div class="card-body scroll-box" id="alerts-list">No alerts yet.</div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <span>4. Egress Proxy Audit Log (<code>:3128</code>)</span>
+            <span class="meta" id="proxy-count">0 reqs</span>
+          </div>
+          <div class="card-body scroll-box" id="proxy-logs">No proxy traffic yet.</div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <span>5. Attacker C2 Loot &amp; Quarantine Log</span>
+            <span class="meta" id="loot-count">0 loot</span>
+          </div>
+          <div class="card-body scroll-box">
+            <div style="font-size:0.78rem;font-weight:700;margin-bottom:6px;color:#fca5a5;">Auto-Quarantine Actions</div>
+            <div id="quarantine-logs" style="margin-bottom:12px;">No pods quarantined.</div>
+            <div style="font-size:0.78rem;font-weight:700;margin-bottom:6px;color:#fcd34d;">Captured Attacker C2 Loot (<code>attacker-c2</code>)</div>
+            <div id="attacker-loot">No loot captured.</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    let proxyMode = "detect";
+    let autoQuarantine = false;
+
+    let SCENARIOS = [];
+
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+    }
+
+    async function loadScenarios() {
+      try {
+        const res = await fetch("/api/scenarios");
+        const data = await res.json();
+        SCENARIOS = Object.entries(data.scenarios || {}).map(([id, meta]) => ({
+          id,
+          title: meta.title || id,
+          desc: meta.description || "",
+        }));
+      } catch (e) {
+        SCENARIOS = [];
+      }
+      renderScenarioButtons();
+    }
+
+    function renderScenarioButtons() {
+      const el = document.getElementById("scenario-list");
+      el.innerHTML = SCENARIOS.map(s => `
+        <button class="scenario-btn ${s.id === 'benign-build' ? 'primary' : ''}" onclick="runScenario('${esc(s.id)}')">
+          <span class="scenario-title">${esc(s.title)}</span>
+          <span class="scenario-desc">${esc(s.desc)}</span>
+        </button>
+      `).join("");
+    }
+
+    async function runScenario(scenario) {
+      const hardened = document.getElementById("chk-hardened").checked;
+      const statusEl = document.getElementById("launch-status");
+      statusEl.textContent = `Launching ${scenario} (hardened=${hardened})...`;
+      const res = await fetch("/api/jobs/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scenario, hardened })
+      });
+      const data = await res.json();
+      statusEl.textContent = res.ok
+        ? `Started Job ${data.job_name} (hardened=${data.hardened})`
+        : `Error: ${data.detail}`;
+      setTimeout(refreshAll, 900);
+    }
+
+    async function setProxyMode(mode) {
+      await fetch("/api/proxy/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode })
+      });
+      await refreshAll();
+    }
+
+    async function toggleQuarantine() {
+      await fetch("/api/quarantine", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: !autoQuarantine })
+      });
+      await refreshAll();
+    }
+
+    async function clearAll() {
+      await Promise.all([
+        fetch("/api/alerts/clear", { method: "POST" }),
+        fetch("/api/proxy/logs/clear", { method: "POST" }),
+        fetch("/api/attacker/loot/clear", { method: "POST" }),
+        fetch("/api/quarantine/clear", { method: "POST" }),
+      ]);
+      await refreshAll();
+    }
+
+    async function showJobLogs(jobName) {
+      const box = document.getElementById(`job-log-${jobName}`);
+      if (!box) return;
+      box.textContent = "Loading logs...";
+      const res = await fetch(`/api/jobs/${encodeURIComponent(jobName)}/logs`);
+      const data = await res.json();
+      box.textContent = data.logs || "(empty)";
+    }
+
+    async function refreshAll() {
+      const ciOnly = document.getElementById("chk-ci-only").checked;
+      const [cfgRes, qRes, alertsRes, jobsRes, proxyLogsRes, lootRes] = await Promise.all([
+        fetch("/api/proxy/config"),
+        fetch("/api/quarantine"),
+        fetch(`/api/alerts?ci_only=${ciOnly}&limit=100`),
+        fetch("/api/jobs"),
+        fetch("/api/proxy/logs?limit=40"),
+        fetch("/api/attacker/loot"),
+      ]);
+
+      const cfg = await cfgRes.json();
+      proxyMode = cfg.mode || "detect";
+      document.getElementById("btn-mode-detect").className = proxyMode === "detect" ? "active-green" : "";
+      document.getElementById("btn-mode-block").className = proxyMode === "block" ? "active-red" : "";
+
+      const q = await qRes.json();
+      autoQuarantine = !!q.enabled;
+      const qBtn = document.getElementById("btn-quarantine");
+      qBtn.textContent = autoQuarantine ? "ON (Kill Critical Pods)" : "OFF";
+      qBtn.className = autoQuarantine ? "active-red" : "";
+
+      const qLogs = q.events || [];
+      document.getElementById("quarantine-logs").innerHTML = qLogs.length
+        ? qLogs.map(ev => `
+          <div class="list-item">
+            <div class="alert-top">
+              <span class="badge b-critical">${esc(ev.outcome)}</span>
+              <span class="meta">${esc(ev.containment_ms)} ms</span>
+            </div>
+            <div class="meta">pod=${esc(ev.pod_name)} rule="${esc(ev.trigger_rule)}"</div>
+            ${ev.forensics ? `
+              <details>
+                <summary>Forensic snapshot (pre-kill)</summary>
+                <pre>${esc(`ip=${ev.forensics.pod_ip || 'n/a'} phase=${ev.forensics.phase || 'n/a'} image=${ev.forensics.image || 'n/a'}\n---\n${ev.forensics.logs || '(empty)'}`)}</pre>
+              </details>
+            ` : ''}
+          </div>
+        `).join("")
+        : `<div class="meta">No pods quarantined.</div>`;
+
+      const alerts = await alertsRes.json();
+      document.getElementById("alerts-count").textContent = `${alerts.count} shown (${alerts.total} matching)`;
+      document.getElementById("alerts-list").innerHTML = (alerts.items || []).length
+        ? alerts.items.map(a => `
+          <div class="alert-item">
+            <div class="alert-top">
+              <div>
+                <span class="badge ${a.source === 'falco' ? 'b-falco' : 'b-egress'}">${esc(a.source)}</span>
+                <span class="badge ${String(a.priority).toLowerCase() === 'critical' ? 'b-critical' : 'b-warning'}">${esc(a.priority)}</span>
+                ${(a.occurrences && a.occurrences > 1) ? `<span class="badge b-egress">x${esc(a.occurrences)}</span>` : ''}
+                <strong>${esc(a.rule)}</strong>
+              </div>
+              <span class="meta">${esc(a.k8s_pod || a.k8s_ns || '')} &middot; ${esc((a.last_seen || a.timestamp || '').slice(11, 19))}</span>
+            </div>
+            <div class="alert-output">${esc(a.output)}</div>
+            <details>
+              <summary>Inspect raw JSON event</summary>
+              <pre>${esc(JSON.stringify(a.raw, null, 2))}</pre>
+            </details>
+          </div>
+        `).join("")
+        : `<div class="meta">No alerts matching filter.</div>`;
+
+      const jobs = await jobsRes.json();
+      document.getElementById("jobs-list").innerHTML = (jobs.items || []).length
+        ? jobs.items.slice(0, 12).map(j => `
+          <div class="list-item">
+            <div class="alert-top">
+              <strong>${esc(j.job_name)}</strong>
+              <span class="badge ${j.state === 'Succeeded' ? 'b-ok' : (j.state === 'Quarantined' || j.state === 'Failed' ? 'b-critical' : 'b-warning')}">${esc(j.state)}</span>
+            </div>
+            <div class="meta">pod=${esc(j.pod_name || 'gone')} (${esc(j.pod_phase)}) &middot; hardened=${j.hardened}</div>
+            <details ontoggle="if(this.open) showJobLogs('${esc(j.job_name)}')">
+              <summary>Pod stdout</summary>
+              <pre id="job-log-${esc(j.job_name)}">Expand to load...</pre>
+            </details>
+          </div>
+        `).join("")
+        : `<div class="meta">No CI jobs run yet.</div>`;
+
+      const plogs = await proxyLogsRes.json();
+      document.getElementById("proxy-count").textContent = `${plogs.count || 0} reqs`;
+      document.getElementById("proxy-logs").innerHTML = (plogs.items || []).length
+        ? plogs.items.map(p => `
+          <div class="list-item">
+            <div class="alert-top">
+              <span class="badge ${p.action === 'allowed' ? 'b-ok' : (p.action === 'blocked' ? 'b-critical' : 'b-warning')}">${esc(p.action)}</span>
+              <span class="meta">${esc(p.method)} ${esc(p.host)}</span>
+            </div>
+            <div class="meta">${esc(p.url)} ${p.reasons?.length ? '| ' + esc(p.reasons.join(', ')) : ''}</div>
+          </div>
+        `).join("")
+        : `<div class="meta">No HTTP proxy requests yet.</div>`;
+
+      const loot = await lootRes.json();
+      document.getElementById("loot-count").textContent = `${loot.count || 0} loot`;
+      document.getElementById("attacker-loot").innerHTML = (loot.items || []).length
+        ? loot.items.map(l => `
+          <div class="list-item">
+            <div class="alert-top">
+              <span class="badge b-critical">${esc(l.kind)}</span>
+              <span class="meta">port ${esc(l.port)} from ${esc(l.source)}</span>
+            </div>
+            <pre>${esc(l.payload)}</pre>
+          </div>
+        `).join("")
+        : `<div class="meta">No loot captured.</div>`;
+    }
+
+    loadScenarios();
+    refreshAll();
+    setInterval(refreshAll, 3000);
+  </script>
+</body>
+</html>
