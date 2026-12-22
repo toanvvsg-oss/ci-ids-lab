@@ -1,9 +1,15 @@
-# Production Reference NetworkPolicy for CI Runners
+# Strict Egress Lockdown NetworkPolicy for CI Runners (Lab 09)
 #
-# NOTE: kind's default CNI (`kindnet`) does NOT enforce Kubernetes NetworkPolicy.
-# In production clusters using Cilium or Calico, apply this policy to force all
-# runner egress through DNS (53) and the Egress Proxy (3128) at L3/L4, making
-# raw-socket proxy bypass (like `attack-reverse-shell`) fail at the kernel/eBPF CNI layer.
+# NOTE: `kind v0.24+` added Kubernetes NetworkPolicy enforcement to its default CNI
+# (`kindnet` via `sigs.k8s.io/kube-network-policies`), so this policy is genuinely
+# enforced in this local `kind` cluster (verified by `make test-netpol` / Lab 09).
+# In production clusters, pair L3/L4 NetworkPolicies with Cilium or Calico L7/DNS
+# policies and TLS inspection.
+#
+# Scoped via `podSelector: {matchLabels: {ci-netpol: enforced}}` so enforced pods
+# are restricted strictly to CoreDNS (:53) and egress-proxy (:3128) — denying BOTH
+# direct `ci-system` bypasses AND `ci-ids` control-plane endpoints — while leaving
+# baseline comparison pods governed by `ci-runner-control-plane-isolation`.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -12,7 +18,9 @@ metadata:
   labels:
     app.kubernetes.io/part-of: ci-ids-lab
 spec:
-  podSelector: {}
+  podSelector:
+    matchLabels:
+      ci-netpol: enforced
   policyTypes:
     - Ingress
     - Egress
@@ -31,7 +39,7 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-    # Allow outbound HTTP/HTTPS only through egress-proxy in ci-ids
+    # Allow outbound HTTP/HTTPS ONLY through egress-proxy (:3128) in ci-ids
     - to:
         - namespaceSelector:
             matchLabels:

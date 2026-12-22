@@ -14,10 +14,11 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+COPY common ./common
 COPY ci_services ./ci_services
 COPY egress_proxy ./egress_proxy
 COPY ids_console ./ids_console
 COPY runners /opt/runners
-RUN chmod +x /opt/runners/*.sh && mkdir -p /workspace
+RUN chmod 755 /opt/runners/*.sh && mkdir -p /workspace && chmod 1777 /workspace
 
 EXPOSE 8000 8001 3128 9000 4444 53/udp

@@ -3,11 +3,13 @@ apiVersion: kind.x-k8s.io/v1alpha4
 nodes:
   - role: control-plane
     extraPortMappings:
-      # ids-console (SOC UI & Alert Collector)
+      # ids-console (SOC UI & Alert Collector) — loopback-only by default
       - containerPort: 30180
         hostPort: 8180
+        listenAddress: "127.0.0.1"
         protocol: TCP
-      # attacker-c2 (Simulated External Attacker HTTP Loot & Dropper)
+      # attacker-c2 (Simulated External Attacker HTTP Loot & Dropper) — loopback-only
       - containerPort: 30181
         hostPort: 8181
+        listenAddress: "127.0.0.1"
         protocol: TCP

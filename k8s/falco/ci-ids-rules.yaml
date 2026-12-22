@@ -10,43 +10,52 @@ data:
     - macro: ci_runner_container
       condition: container and k8s.ns.name = "ci-runners" and not proc.name startswith "runc"
 
+    - macro: ci_builder_container
+      condition: container and k8s.ns.name = "ci-builders" and not proc.name startswith "runc"
+
+    - macro: ci_workload_container
+      condition: container and k8s.ns.name in ("ci-runners", "ci-builders") and not proc.name startswith "runc"
+
     - rule: CI Secret File Read
-      desc: Detect a CI runner container opening secret files under /secrets/ or /etc/shadow (exempting legitimate release-stage builds)
-      # Note: in production, enforce ci-stage=release via admission policy (Kyverno/Gatekeeper) so untrusted PR jobs cannot self-label.
+      desc: Detect a CI workload opening secret files under /secrets/ or /etc/shadow (strictly exempting release-signer reading only /secrets/release-signing-key)
+      # In production, enforce ci-role=release-signer via admission policy (Kyverno/Gatekeeper/VAP)
+      # so untrusted PR workloads cannot self-label. Reading /secrets/deploy-token or /etc/shadow
+      # still alerts CRITICAL even inside a release-signer pod.
       condition: >
-        ci_runner_container and
+        ci_workload_container and
         evt.type in (open, openat, openat2) and
         evt.is_open_read=true and
         (fd.name startswith "/secrets/" or fd.name = "/etc/shadow") and
-        not (k8s.pod.label[ci-stage] = "release")
+        not (k8s.pod.label[ci-role] = "release-signer" and fd.name = "/secrets/release-signing-key")
       output: >
-        CI runner read sensitive secret file
+        CI workload read sensitive secret file
         (pod=%k8s.pod.name ns=%k8s.ns.name proc=%proc.name cmd=%proc.cmdline file=%fd.name user=%user.name)
       priority: CRITICAL
       tags: [ci_ids, secret_access]
 
     - rule: CI Kubernetes ServiceAccount Token Read
-      desc: Detect a CI runner reading the mounted Kubernetes ServiceAccount token
+      desc: Detect a CI workload reading the mounted Kubernetes ServiceAccount token
       condition: >
-        ci_runner_container and
+        ci_workload_container and
         evt.type in (open, openat, openat2) and
         evt.is_open_read=true and
         (fd.name startswith "/var/run/secrets/kubernetes.io/serviceaccount/" or
          fd.name startswith "/run/secrets/kubernetes.io/serviceaccount/")
       output: >
-        CI runner read Kubernetes ServiceAccount token
+        CI workload read Kubernetes ServiceAccount token
         (pod=%k8s.pod.name ns=%k8s.ns.name proc=%proc.name cmd=%proc.cmdline file=%fd.name)
       priority: CRITICAL
       tags: [ci_ids, k8s_recon]
 
     - rule: CI Direct Outbound Proxy Bypass
-      desc: Detect outbound TCP/UDP connect from a CI runner bypassing the egress proxy (:3128) and DNS (:53)
+      desc: Detect outbound TCP/UDP connect, sendto, or sendmsg from a CI runner bypassing the egress proxy (:3128), DNS (:53), and optional remote BuildKit daemon (:1234)
       condition: >
         ci_runner_container and
-        evt.type = connect and
+        evt.type in (connect, sendto, sendmsg) and
         (fd.typechar = 4 or fd.typechar = 6) and
         fd.sport != 53 and
         fd.sport != 3128 and
+        fd.sport != 1234 and
         not (fd.sip = "127.0.0.1" or fd.sip = "::1" or fd.sip = "0.0.0.0")
       output: >
         CI runner bypassed egress proxy with direct outbound connection
@@ -55,28 +64,32 @@ data:
       tags: [ci_ids, proxy_bypass, c2_egress]
 
     - rule: CI Execution from Temp Directory
-      desc: Detect executing a binary staged inside /tmp, /dev/shm, or /var/tmp in a CI runner
+      desc: Detect executing a binary staged inside /tmp, /dev/shm, or /var/tmp in a CI workload
       condition: >
-        ci_runner_container and
+        ci_workload_container and
         evt.type in (execve, execveat) and
         (proc.exepath startswith "/tmp/" or
          proc.exepath startswith "/dev/shm/" or
          proc.exepath startswith "/var/tmp/")
       output: >
-        CI runner executed binary from temporary directory
+        CI workload executed binary from temporary directory
         (pod=%k8s.pod.name ns=%k8s.ns.name exe=%proc.exepath cmd=%proc.cmdline parent=%proc.pname)
       priority: CRITICAL
       tags: [ci_ids, dropper]
 
     - rule: CI Interactive or Suspicious Shell Spawn
-      desc: Detect interactive or /dev/tcp shell execution inside a CI runner pod
+      desc: Detect interactive (-i flag) or /dev/tcp shell execution inside a CI workload without false-matching filenames containing '-i' (e.g. /workspace/qa-id)
       condition: >
-        ci_runner_container and
+        ci_workload_container and
         evt.type in (execve, execveat) and
         proc.name in (bash, sh, dash) and
-        (proc.cmdline contains "-i" or proc.cmdline contains "/dev/tcp/")
+        (proc.args contains " -i " or
+         proc.args startswith "-i " or
+         proc.args endswith " -i" or
+         proc.args = "-i" or
+         proc.cmdline contains "/dev/tcp/")
       output: >
-        CI runner spawned suspicious interactive shell
+        CI workload spawned suspicious interactive shell
         (pod=%k8s.pod.name ns=%k8s.ns.name proc=%proc.name cmd=%proc.cmdline parent=%proc.pname)
       priority: CRITICAL
       tags: [ci_ids, reverse_shell]
@@ -84,19 +97,19 @@ data:
     - rule: CI Fileless Memory Execution
       desc: Detect executing an anonymous in-memory binary via memfd_create (bypasses readOnlyRootFilesystem and /tmp rules)
       condition: >
-        ci_runner_container and
+        ci_workload_container and
         evt.type in (execve, execveat) and
         (proc.is_exe_from_memfd = true or proc.exepath contains "memfd:")
       output: >
-        CI runner executed fileless binary from memfd
+        CI workload executed fileless binary from memfd
         (pod=%k8s.pod.name ns=%k8s.ns.name exe=%proc.exepath cmd=%proc.cmdline parent=%proc.pname)
       priority: CRITICAL
       tags: [ci_ids, fileless_exec]
 
     - rule: CI Container Escape & Runtime Socket Recon
-      desc: Detect a CI runner probing container runtime sockets, /proc/1/root, or escape utilities
+      desc: Detect a CI workload probing container runtime sockets, /proc/1/root, or escape utilities
       condition: >
-        ci_runner_container and
+        ci_workload_container and
         (
           (evt.type in (open, openat, openat2) and
            (fd.name = "/var/run/docker.sock" or
@@ -109,20 +122,20 @@ data:
            not (proc.name = "mount" and proc.cmdline contains "io.containerd.runtime.v2.task"))
         )
       output: >
-        CI runner probed container runtime or escape surface
+        CI workload probed container runtime or escape surface
         (pod=%k8s.pod.name ns=%k8s.ns.name proc=%proc.name cmd=%proc.cmdline file=%fd.name)
       priority: WARNING
       tags: [ci_ids, host_recon]
 
     - rule: CI Process Environment Scraping
-      desc: Detect a CI runner reading /proc/*/environ or /proc/*/mem to harvest credentials from process memory
+      desc: Detect a CI workload reading /proc/*/environ or /proc/*/mem to harvest credentials from process memory
       condition: >
-        ci_runner_container and
+        ci_workload_container and
         evt.type in (open, openat, openat2) and
         evt.is_open_read=true and
         (fd.name pmatch (/proc/*/environ, /proc/thread-self/environ, /proc/*/task/*/environ, /proc/*/mem))
       output: >
-        CI runner scraped process environment or memory
+        CI workload scraped process environment or memory
         (pod=%k8s.pod.name ns=%k8s.ns.name proc=%proc.name cmd=%proc.cmdline file=%fd.name)
       priority: WARNING
       tags: [ci_ids, env_scraping]
@@ -141,3 +154,16 @@ data:
         (pod=%k8s.pod.name ns=%k8s.ns.name proc=%proc.name cmd=%proc.cmdline dest=%fd.sip:%fd.sport conn=%fd.name)
       priority: CRITICAL
       tags: [ci_ids, dns_exfil, proxy_bypass]
+
+    - rule: CI BuildKit Worker Execution
+      desc: Observe build step execution inside the optional remote BuildKit worker namespace (ci-builders) for Lab 13 runner-vs-builder coverage comparisons
+      condition: >
+        ci_builder_container and
+        evt.type in (execve, execveat) and
+        proc.name in (python3, sh, bash, dash) and
+        not (proc.cmdline contains "/opt/buildkit-worker/worker.py")
+      output: >
+        CI remote BuildKit worker executed build step
+        (pod=%k8s.pod.name ns=%k8s.ns.name proc=%proc.name cmd=%proc.cmdline cwd=%proc.cwd)
+      priority: NOTICE
+      tags: [ci_ids, buildkit, remote_builder]

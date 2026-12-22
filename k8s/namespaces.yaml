@@ -20,12 +20,86 @@ metadata:
     app.kubernetes.io/part-of: ci-ids-lab
 ---
 apiVersion: v1
+kind: Namespace
+metadata:
+  name: ci-builders
+  labels:
+    app.kubernetes.io/part-of: ci-ids-lab
+---
+# Legacy classroom synthetic secret — ONLY mounted when profile=legacy is requested.
+# Hardened PR runners never receive this Secret or CI_DEPLOY_TOKEN.
+apiVersion: v1
 kind: Secret
 metadata:
   name: ci-build-secrets
   namespace: ci-runners
   labels:
     app.kubernetes.io/part-of: ci-ids-lab
+    ci-ids-lab/secret-class: legacy-classroom-synthetic
 type: Opaque
 stringData:
   deploy-token: "ci_prod_secret_9f8e7d6c5b4a3210"
+---
+# Stage-separated synthetic release signing key — mounted ONLY into release-signer jobs.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ci-release-signing-key
+  namespace: ci-runners
+  labels:
+    app.kubernetes.io/part-of: ci-ids-lab
+    ci-ids-lab/secret-class: release-signing
+type: Opaque
+stringData:
+  release-signing-key: "ci_release_hmac_key_8a7b6c5d4e3f"
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-pr-runner
+  namespace: ci-runners
+  labels:
+    app.kubernetes.io/part-of: ci-ids-lab
+    ci-role: pr-runner
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-release-signer
+  namespace: ci-runners
+  labels:
+    app.kubernetes.io/part-of: ci-ids-lab
+    ci-role: release-signer
+automountServiceAccountToken: false
+---
+# Control-plane and sensor authentication tokens (ci-ids namespace only).
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ci-ids-auth
+  namespace: ci-ids
+  labels:
+    app.kubernetes.io/part-of: ci-ids-lab
+type: Opaque
+stringData:
+  operator-token: "ci-ids-operator-dev-token"
+  sensor-falco-token: "ci-ids-sensor-falco-token"
+  sensor-proxy-token: "ci-ids-sensor-proxy-token"
+  sensor-ciservices-token: "ci-ids-sensor-ciservices-token"
+  proxy-control-token: "ci-ids-proxy-control-token"
+  proxy-forward-token: "ci-ids-proxy-forward-token"
+---
+# Mirrored subset for ci-system workloads ONLY — NEVER includes operator-token.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ci-system-auth
+  namespace: ci-system
+  labels:
+    app.kubernetes.io/part-of: ci-ids-lab
+type: Opaque
+stringData:
+  sensor-ciservices-token: "ci-ids-sensor-ciservices-token"
+  proxy-control-token: "ci-ids-proxy-control-token"
+  proxy-forward-token: "ci-ids-proxy-forward-token"

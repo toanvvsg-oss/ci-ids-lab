@@ -599,7 +599,7 @@
     <a class="chip" href="#basics">Basics</a>
     <a class="chip" href="#architecture">Architecture</a>
     <a class="chip" href="#scenarios">11 Scenarios</a>
-    <a class="chip" href="#v2">v2–v3 Upgrades</a>
+    <a class="chip" href="#v2">v2–v4 Upgrades</a>
     <a class="chip" href="#purple">Purple Audit</a>
     <a class="chip" href="#cloud">kind vs GKE vs EKS</a>
     <a class="chip" href="#labs">Lab Path</a>
@@ -609,23 +609,23 @@
 
   <main>
     <div class="hero">
-      <div class="eyebrow">iPhone Study Edition · v3 LGTM</div>
+      <div class="eyebrow">iPhone Study Edition · v4 Experimental Rigor</div>
       <h1>Understand CI/CD Intrusion Detection in 10 Minutes</h1>
       <p class="lead">
-        A clean, mobile-first guide to your <strong>ci-ids-lab</strong>: how Falco eBPF, an L7 Egress Proxy, Artifact Provenance checks, and Multi-Stage Auto-Quarantine catch compromised build runners.
+        A clean, mobile-first guide to your <strong>ci-ids-lab</strong>: how Falco eBPF, an L7 Egress Proxy, SLSA Ed25519 promotion, and Watch-backed Auto-Quarantine catch compromised build runners.
       </p>
       <div class="stat-row">
         <div class="stat">
-          <div class="stat-num" style="color:var(--green)">2 + 9</div>
-          <div class="stat-label">Good / Attack Cases</div>
+          <div class="stat-num" style="color:var(--green)">15</div>
+          <div class="stat-label">Labs (00–14)</div>
         </div>
         <div class="stat">
-          <div class="stat-num" style="color:var(--purple)">9</div>
+          <div class="stat-num" style="color:var(--purple)">10+</div>
           <div class="stat-label">Falco CI Rules</div>
         </div>
         <div class="stat">
-          <div class="stat-num" style="color:var(--accent)">15/15</div>
-          <div class="stat-label">Smoke Tests Pass</div>
+          <div class="stat-num" style="color:var(--accent)">16+</div>
+          <div class="stat-label">v4 Smoke Checks</div>
         </div>
       </div>
     </div>
@@ -885,8 +885,8 @@
 
     <!-- V2 & V3 UPGRADES -->
     <section id="v2">
-      <h2>4. What We Built in v2 &amp; v3</h2>
-      <p class="section-intro">Hardening gaps closed in v2 and realistic enterprise detections added in v3.</p>
+      <h2>4. What We Built in v2, v3 &amp; v4</h2>
+      <p class="section-intro">Hardening gaps closed in v2, realistic detections in v3, and experimental rigor in v4.</p>
 
       <div class="card">
         <h3><span class="badge b-falco">Falco</span>Closed the <code>:8000</code> Bypass Loophole</h3>
@@ -921,7 +921,27 @@
 
       <div class="card">
         <h3><span class="badge b-crit">v3 SOC</span>Provenance Alerts &amp; Multi-Stage Correlation</h3>
-        <p><code>ci-services</code> checks uploaded artifact SHA-256 provenance and backdoor markers, pushing <code>CI Artifact Integrity / Provenance Mismatch</code> to <code>/api/alerts/integrity</code>. Meanwhile, <code>ids-console</code> escalates 2+ distinct <code>WARNING</code> rules on the same pod within 60s into <code>CI Correlated Multi-Stage Intrusion</code> (<code>CRITICAL</code>)—capable of triggering Auto-Quarantine.</p>
+        <p><code>ci-services</code> checks uploaded artifact SHA-256 provenance and backdoor markers, pushing <code>CI Artifact Integrity / Provenance Mismatch</code> to <code>/api/alerts/integrity</code>. Meanwhile, <code>ids-console</code> escalates qualifying pairs of distinct <code>WARNING</code> rules on the same resolved <code>pod_uid</code> within 60s into <code>CI Correlated Multi-Stage Intrusion</code> (<code>CRITICAL</code>).</p>
+      </div>
+
+      <div class="card">
+        <h3><span class="badge b-good">v4 Auth</span>Operator, Sensor &amp; Control Tokens + <code>127.0.0.1</code></h3>
+        <p><code>kind-config.yaml</code> binds ports <code>8180</code>/<code>8181</code> to loopback only (recreate existing clusters to rebind). UI mutations require <code>make operator-token</code> (cookie session or <code>X-Operator-Token</code>), sensors use <code>X-Sensor-Token</code>, proxy/service mutations use <code>X-Control-Token</code>, and <code>X-Forwarded-For</code> is trusted only with <code>X-Proxy-Forward-Token</code>.</p>
+      </div>
+
+      <div class="card">
+        <h3><span class="badge b-good">v4 Timing</span><code>delete_accepted_ms</code> vs. Confirmed <code>terminated</code></h3>
+        <p>Replaced conflated <code>containment_ms</code> with <code>delete_accepted_ms</code>, <code>runtime_exit_ms</code> (<code>null</code>/<code>unknown</code> until observed), and explicit <code>state</code> — reserving <code>terminated</code> strictly for confirmed Watch exit. Pod deletes include <code>preconditions.uid</code>, timeout reconciliation, and bounded retries.</p>
+      </div>
+
+      <div class="card">
+        <h3><span class="badge b-falco">v4 Health</span>Sensor Outages, Redaction &amp; Unconfounded DLP</h3>
+        <p><code>POST /api/test/ingest-fault</code> (<code>503</code>) flips <code>GET /api/sensors/health</code> to <code>degraded</code> with <code>fresh_for_clean_verdict=false</code> so missing telemetry never looks "clean". Redaction strips <code>REDACT_SENTINEL_*</code> &amp; tokens from operational telemetry (separate from <code>attacker-c2</code>). <code>benign-split-dlp-probe</code> proves split-DLP by toggling only <code>split_dlp_enabled</code> against an allowlisted receiver.</p>
+      </div>
+
+      <div class="card">
+        <h3><span class="badge b-proxy">v4 Supply</span>SLSA Ed25519 Promotion &amp; Remote BuildKit</h3>
+        <p><code>POST /api/artifacts/promote</code> verifies real Ed25519 DSSE provenance aligned with SLSA v1.2 (fail-closed against missing evidence, changed bytes, unexpected builder, or wrong revision) — distinct from alert-only <code>/artifacts/upload</code>. Optional Lab 13 deploys a remote builder worker in <code>ci-builders</code> to show why a shared builder <code>pod_uid</code> needs <code>run_id</code> provenance.</p>
       </div>
 
       <div class="callout warn">
@@ -1103,6 +1123,10 @@ t~582ms  DELETE pod (37.3ms) — too late!</code></pre>
       <h2>6. Deep Dive: <code>kind</code> vs. GKE vs. EKS</h2>
       <p class="section-intro">How both <strong>offender attack paths</strong> and <strong>defender controls</strong> change when moving CI runners from local <code>kind</code> to production GKE or EKS (matches Lab 08).</p>
 
+      <div class="callout warn">
+        <strong>Untested Cloud Reference:</strong> GKE and EKS notes below are <strong>reference architecture</strong>, not deployed or verified on live cloud clusters in this local <code>kind</code> lab. Re-test policies, runtime sensors, and sandboxing in a staging cloud cluster before relying on them.
+      </div>
+
       <div class="filter-row" role="group" aria-label="Filter cloud cards">
         <button class="filter-btn active" onclick="filterCloud('all', this)">All</button>
         <button class="filter-btn" onclick="filterCloud('offender', this)">Offender View</button>
@@ -1121,11 +1145,11 @@ t~582ms  DELETE pod (37.3ms) — too late!</code></pre>
             <span class="chev">›</span>
           </summary>
           <div class="acc-body">
-            <p><strong>CNI / NetworkPolicy:</strong> <code>kind</code> uses <code>kindnet</code> (no enforcement). <strong>GKE</strong> uses <strong>Dataplane V2 (Cilium eBPF)</strong> enforcing <code>NetworkPolicy</code> + <code>FQDNNetworkPolicy</code>. <strong>EKS</strong> uses <strong>AWS VPC CNI</strong> (real VPC ENI IPs) + native eBPF Network Policy (or Cilium) + <strong>Security Groups for Pods (SGP)</strong>.</p>
+            <p><strong>CNI / NetworkPolicy:</strong> <code>kind v0.24+</code> uses <code>kindnet</code> with <strong>built-in NetworkPolicy enforcement</strong> (<code>sigs.k8s.io/kube-network-policies</code>, verified in Lab 09; older <code>&lt; v0.24</code> did not enforce). <strong>GKE</strong> uses <strong>Dataplane V2 (Cilium eBPF)</strong> enforcing <code>NetworkPolicy</code> + <code>FQDNNetworkPolicy</code>. <strong>EKS</strong> uses <strong>AWS VPC CNI</strong> + native eBPF Network Policy (or Cilium) + <strong>Security Groups for Pods (SGP)</strong>.</p>
             <p><strong>DNS Control:</strong> <code>kind</code> has unlogged CoreDNS (<code>10.96.0.10</code>). <strong>GKE</strong> has <strong>Cloud DNS Logging + Response Policies</strong> (VPC IP or NodeLocal <code>169.254.20.10</code>). <strong>EKS</strong> has <strong>Route 53 Query Logging + Route 53 DNS Firewall</strong> (<code>10.100.0.10</code> / <code>172.20.0.10</code>).</p>
-            <p><strong>Identity:</strong> <code>kind</code> uses static Secrets. <strong>GKE</strong> uses <strong>Workload Identity Federation</strong> (intercepts <code>169.254.169.254</code>). <strong>EKS</strong> uses <strong>EKS Pod Identity</strong> (<code>169.254.170.23</code>) or <strong>IRSA</strong> (projected OIDC JWT).</p>
+            <p><strong>Identity:</strong> <code>kind</code> defaults to <code>PROFILE=hardened</code> (no PR secrets; <code>release-signing-key</code> only in release). <strong>GKE</strong> uses <strong>Workload Identity Federation</strong> (intercepts <code>169.254.169.254</code>). <strong>EKS</strong> uses <strong>EKS Pod Identity</strong> (<code>169.254.170.23</code>) or <strong>IRSA</strong> (projected OIDC JWT).</p>
             <p><strong>L7 Egress / Living Off Cloud:</strong> <code>kind</code> has 1 Python proxy pod. <strong>GKE</strong> uses <strong>Cloud NAT + Secure Web Proxy (SWP) + VPC Service Controls (VPC-SC)</strong>. <strong>EKS</strong> uses <strong>AWS Network Firewall + S3/ECR VPC Endpoint Policies</strong> (<code>aws:ResourceOrgID</code>).</p>
-            <p><strong>Runtime eBPF:</strong> <strong>GKE Standard (COS)</strong> runs Falco <code>modern_ebpf</code> / Tetragon, while <strong>Autopilot</strong> blocks arbitrary privileged DaemonSets (use <strong>GKE Security Posture</strong>). <strong>EKS EC2/Bottlerocket</strong> runs Falco / Tetragon / <strong>GuardDuty EKS Runtime Monitoring</strong>; <strong>Fargate</strong> uses GuardDuty Fargate monitoring (no DaemonSets).</p>
+            <p><strong>Posture vs. Runtime eBPF:</strong> <strong>GKE Security Posture</strong> reports <em>posture findings</em> (not inline blocking). <strong>GKE Standard (COS)</strong> runs Falco <code>modern_ebpf</code> / <strong>Tetragon</strong> (sync <code>Sigkill</code>); <strong>gVisor</strong> intercepts syscalls in userspace (Sentry/<code>runsc</code>), blinding host eBPF unless Sentry tracing is integrated &amp; tested! <strong>EKS EC2</strong> supports Falco / Tetragon / <strong>GuardDuty Runtime Monitoring</strong>; <strong>EKS on Fargate is NOT supported</strong> by GuardDuty Runtime Monitoring (only <strong>ECS on Fargate</strong> is, via managed sidecar).</p>
           </div>
         </details>
 
@@ -1185,7 +1209,7 @@ t~582ms  DELETE pod (37.3ms) — too late!</code></pre>
               <li><strong>Network &amp; DNS:</strong> Enable <strong>Dataplane V2</strong> + default-deny egress <code>NetworkPolicy</code> &amp; <code>FQDNNetworkPolicy</code>; route external HTTP(S) through <strong>Cloud NAT + Secure Web Proxy (SWP)</strong>; enable <strong>Cloud DNS Logging + Response Policies</strong>.</li>
               <li><strong>Stop Living Off GCP:</strong> Wrap GCS, Artifact Registry, and Secret Manager in <strong>VPC Service Controls (VPC-SC)</strong> so runners cannot write to attacker-owned external GCP projects.</li>
               <li><strong>Identity &amp; Sandboxing:</strong> Enforce <strong>Workload Identity</strong> on all node pools; split <code>ci-runners-pr</code> and <code>ci-runners-release</code> namespaces; run untrusted PR jobs in <strong>GKE Sandbox (<code>runtimeClassName: gvisor</code>)</strong> on dedicated tainted node pools.</li>
-              <li><strong>Runtime &amp; Provenance:</strong> Falco <code>modern_ebpf</code> + <strong>Tetragon</strong> on Standard (or <strong>GKE Security Posture</strong> on Autopilot), PSA <code>restricted</code>, and <strong>Binary Authorization</strong> for signed SLSA attestations.</li>
+              <li><strong>Runtime &amp; Provenance:</strong> Falco <code>modern_ebpf</code> + <strong>Tetragon</strong> (inline sync <code>Sigkill</code>) on Standard; treat <strong>GKE Security Posture</strong> as <em>posture findings</em> only. If using <strong>gVisor</strong>, explicitly test <code>runsc</code> Sentry trace visibility before trusting Falco rules. Pair with PSA <code>restricted</code> and <strong>Binary Authorization</strong>.</li>
             </ul>
           </div>
         </details>
@@ -1203,7 +1227,7 @@ t~582ms  DELETE pod (37.3ms) — too late!</code></pre>
               <li><strong>Lock Down Metadata First:</strong> Enforce <strong>IMDSv2 (<code>HttpTokens: required</code>)</strong> AND <strong><code>HttpPutResponseHopLimit: 1</code></strong> on every node group / Karpenter <code>EC2NodeClass</code> so pods cannot touch the EC2 node IAM role.</li>
               <li><strong>Identity &amp; Compute Isolation:</strong> Use <strong>EKS Pod Identity</strong> (or IRSA) with namespace-scoped IAM roles; isolate PR vs. Release onto separate tainted <strong>Karpenter NodePools</strong> (Bottlerocket / AL2023, rootless BuildKit/Kaniko instead of privileged <code>dind</code>).</li>
               <li><strong>Network, DNS &amp; Living Off AWS:</strong> Enable <strong>VPC CNI Network Policy</strong> (or Cilium) + <strong>Security Groups for Pods (SGP)</strong>; enable <strong>Route 53 Resolver Query Logging + DNS Firewall</strong>; attach <strong>S3/ECR VPC Endpoint Policies</strong> requiring <code>aws:ResourceOrgID</code> so runners can only access your AWS Org's buckets/registries; filter external egress via <strong>AWS Network Firewall</strong>.</li>
-              <li><strong>Runtime &amp; Provenance:</strong> Enable <strong>GuardDuty EKS Runtime Monitoring</strong> (EC2 + Fargate) + optional Falco/<strong>Tetragon</strong> on EC2; enforce PSA <code>restricted</code> + <strong>Kyverno / Sigstore Cosign / AWS Signer</strong> provenance verification.</li>
+              <li><strong>Runtime &amp; Provenance:</strong> Enable <strong>GuardDuty Runtime Monitoring for EKS (EC2)</strong> + optional Falco/<strong>Tetragon</strong> on EC2 (note: GuardDuty Runtime Monitoring does <strong>NOT</strong> support EKS on Fargate — only ECS on Fargate via sidecar). Enforce PSA <code>restricted</code> + <strong>Kyverno / Sigstore Cosign / AWS Signer</strong> provenance verification.</li>
             </ul>
           </div>
         </details>
@@ -1228,7 +1252,7 @@ t~582ms  DELETE pod (37.3ms) — too late!</code></pre>
 
     <!-- LAB PATH -->
     <section id="labs">
-      <h2>7. Study Checklist (Labs 00–08)</h2>
+      <h2>7. Study Checklist (Labs 00–14)</h2>
       <p class="section-intro">Progress is saved locally on your iPhone.</p>
 
       <div class="card" id="checklist">
@@ -1292,7 +1316,49 @@ t~582ms  DELETE pod (37.3ms) — too late!</code></pre>
           <input type="checkbox" class="step-check" data-id="lab8" />
           <div class="step-text">
             <strong>Lab 08 — <code>kind</code> vs. GKE vs. EKS Threat Model</strong>
-            <span>Defender &amp; offender shifts: Dataplane V2, IMDSv2 Hop=1, VPC-SC, Route 53 DNS Firewall, gVisor/Karpenter.</span>
+            <span>Untested cloud reference: Dataplane V2, gVisor Sentry caveat, GuardDuty EKS vs ECS Fargate, IMDSv2 Hop=1.</span>
+          </div>
+        </div>
+        <div class="step-item">
+          <input type="checkbox" class="step-check" data-id="lab9" />
+          <div class="step-text">
+            <strong>Lab 09 — NetworkPolicy Enforcement Proof</strong>
+            <span><code>make test-netpol</code>: Baseline → Enforced → Cleanup table + receiver receipts on <code>kind v0.24+</code>.</span>
+          </div>
+        </div>
+        <div class="step-item">
+          <input type="checkbox" class="step-check" data-id="lab10" />
+          <div class="step-text">
+            <strong>Lab 10 — Response Timing &amp; Retries</strong>
+            <span><code>delete_accepted_ms</code> vs <code>runtime_exit_ms</code>, <code>preconditions.uid</code>, retry backoff, <code>terminated</code>.</span>
+          </div>
+        </div>
+        <div class="step-item">
+          <input type="checkbox" class="step-check" data-id="lab11" />
+          <div class="step-text">
+            <strong>Lab 11 — Sensor Outages &amp; Redaction</strong>
+            <span><code>503</code> ingest fault → <code>degraded</code> / <code>fresh_for_clean_verdict=false</code> + <code>REDACT_SENTINEL_*</code> proof.</span>
+          </div>
+        </div>
+        <div class="step-item">
+          <input type="checkbox" class="step-check" data-id="lab12" />
+          <div class="step-text">
+            <strong>Lab 12 — Concurrent Jobs &amp; Attribution</strong>
+            <span><code>run_id</code>, <code>job_uid</code>, <code>pod_uid</code>, Watch IP-reuse history, qualifying warning pairs, ambiguous refusal.</span>
+          </div>
+        </div>
+        <div class="step-item">
+          <input type="checkbox" class="step-check" data-id="lab13" />
+          <div class="step-text">
+            <strong>Lab 13 — Remote BuildKit Worker (Optional)</strong>
+            <span><code>make deploy-buildkit</code> + <code>make test-buildkit</code>: shared builder <code>pod_uid</code> vs <code>run_id</code> provenance.</span>
+          </div>
+        </div>
+        <div class="step-item">
+          <input type="checkbox" class="step-check" data-id="lab14" />
+          <div class="step-text">
+            <strong>Lab 14 — Artifact Promotion &amp; SLSA Ed25519</strong>
+            <span>Fail-closed <code>POST /api/artifacts/promote</code> DSSE checks vs alert-only <code>/artifacts/upload</code>.</span>
           </div>
         </div>
       </div>
@@ -1301,9 +1367,13 @@ t~582ms  DELETE pod (37.3ms) — too late!</code></pre>
         <h3>Quick Commands (when back at your PC)</h3>
         <pre><code>cd ~/Work/platform-engineering/ci-ids-lab
 make status          # check pods &amp; health
-make smoke-test      # verify all 15 checks
-make run-job JOB=benign-noisy-build STAGE=release
-make run-job JOB=attack-supply-chain-pr STAGE=pr HARDENED=1</code></pre>
+make operator-token  # local token for UI Sign-In
+make test-offline    # fast Python unit tests
+make test-netpol     # Lab 09 NetworkPolicy proof
+make deploy-buildkit # Lab 13 optional worker
+make test-buildkit   # Lab 13 concurrent build test
+make smoke-test      # full live suite (v4)
+make run-job JOB=attack-k8s-recon PROFILE=legacy</code></pre>
       </div>
     </section>
 
@@ -1389,7 +1459,7 @@ make run-job JOB=attack-supply-chain-pr STAGE=pr HARDENED=1</code></pre>
         <button class="quiz-opt" onclick="answer(this, 0)">GKE automatically enables regex DLP on all encrypted TLS traffic.</button>
         <button class="quiz-opt" onclick="answer(this, 1)">Cilium eBPF synchronously enforces NetworkPolicy/FQDN egress, and Workload Identity replaces static secrets with short-lived per-SA OIDC tokens.</button>
         <button class="quiz-opt" onclick="answer(this, 2)">GKE Autopilot lets you run privileged Falco DaemonSets without restriction.</button>
-        <div class="quiz-explain">Correct! Dataplane V2 actually enforces L3/L4/L7 policies in the kernel (unlike <code>kindnet</code>), and Workload Identity eliminates static key theft—though Autopilot restricts privileged DaemonSets and GKE introduces the <code>169.254.169.254</code> metadata target if misconfigured.</div>
+        <div class="quiz-explain">Correct! Dataplane V2 actually enforces L3/L4/L7 policies synchronously in the kernel (and <code>kind v0.24+</code> now enforces standard NetworkPolicy via <code>kindnet</code> too — see Lab 09). Workload Identity eliminates static key theft, though GKE Sandbox (<code>gVisor</code>) requires dedicated Sentry trace visibility testing.</div>
       </div>
 
       <div class="quiz-card" data-answer="2">
@@ -1406,6 +1476,30 @@ make run-job JOB=attack-supply-chain-pr STAGE=pr HARDENED=1</code></pre>
         <button class="quiz-opt" onclick="answer(this, 1)">Allowlisting <code>storage.googleapis.com</code> and <code>s3.amazonaws.com</code> in an HTTP proxy.</button>
         <button class="quiz-opt" onclick="answer(this, 2)">Setting <code>readOnlyRootFilesystem: true</code> on the runner pod.</button>
         <div class="quiz-explain">Correct! Host allowlists cannot distinguish your bucket from an attacker's bucket on <code>s3.amazonaws.com</code> or <code>storage.googleapis.com</code>. VPC-SC (GCP) and VPC Endpoint Org Policies (AWS) enforce tenant/organization boundaries on the cloud API itself.</div>
+      </div>
+
+      <div class="quiz-card" data-answer="1">
+        <p class="quiz-q">13. Why does <code>ids-console</code> separate <code>delete_accepted_ms</code> from <code>runtime_exit_ms</code> (Lab 10)?</p>
+        <button class="quiz-opt" onclick="answer(this, 0)">Because Kubernetes always kills pods before returning HTTP 200.</button>
+        <button class="quiz-opt" onclick="answer(this, 1)">Because API acceptance (or a <code>404</code>) does not prove the container process actually exited — <code>terminated</code> requires Watch confirmation.</button>
+        <button class="quiz-opt" onclick="answer(this, 2)">Because <code>runtime_exit_ms</code> measures DNS lookup latency.</button>
+        <div class="quiz-explain">Correct! An API <code>200</code>/<code>202</code> only means the deletion request was accepted; <code>runtime_exit_ms</code> stays <code>null</code> (<code>unknown</code>) until Watch/Pod status confirms the container stopped.</div>
+      </div>
+
+      <div class="quiz-card" data-answer="0">
+        <p class="quiz-q">14. A build finishes with 0 alerts, but <code>GET /api/sensors/health</code> shows <code>fresh_for_clean_verdict: false</code> (Lab 11). What should you conclude?</p>
+        <button class="quiz-opt" onclick="answer(this, 0)">The verdict is inconclusive — missing or degraded telemetry can hide real attacks.</button>
+        <button class="quiz-opt" onclick="answer(this, 1)">The build is proven clean because 0 alerts fired.</button>
+        <button class="quiz-opt" onclick="answer(this, 2)"><code>attacker-c2</code> automatically blocked the exfiltration.</button>
+        <div class="quiz-explain">Correct! During a <code>503</code> collector outage or stale heartbeat, silence is not safety. Restore sensor health first and re-run before issuing a clean verdict.</div>
+      </div>
+
+      <div class="quiz-card" data-answer="2">
+        <p class="quiz-q">15. How does <code>POST /api/artifacts/promote</code> differ from <code>POST /artifacts/upload</code> (Lab 14)?</p>
+        <button class="quiz-opt" onclick="answer(this, 0)">Both auto-approve artifacts as long as no tamper substring matches.</button>
+        <button class="quiz-opt" onclick="answer(this, 1)"><code>/artifacts/upload</code> verifies Ed25519 signatures while <code>/api/artifacts/promote</code> only logs warnings.</button>
+        <button class="quiz-opt" onclick="answer(this, 2)"><code>/artifacts/upload</code> is alert-only telemetry (<code>approved: false</code>); <code>/api/artifacts/promote</code> fails closed on missing/invalid Ed25519 DSSE provenance, changed bytes, unexpected builder, or wrong revision.</button>
+        <div class="quiz-explain">Correct! Storing a build upload for visibility never implies release approval. Promotion independently hashes the received bytes and cryptographically verifies the SLSA v1.2-aligned DSSE envelope.</div>
       </div>
     </section>
 

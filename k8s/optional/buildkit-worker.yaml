@@ -1,0 +1,300 @@
+# Optional Remote BuildKit-Architecture Worker in `ci-builders` (Lab 13)
+#
+# Runs a rootless remote build worker (UID 1000, readOnlyRootFilesystem, drop ALL)
+# in the separate `ci-builders` namespace on port 1234, matching the architectural
+# trust boundary of a shared `moby/buildkit:v0.19.0-rootless` remote daemon without
+# requiring host user-namespace / AppArmor relaxations or pulling a 250MB image.
+#
+# Each `POST /build` receives a build context + `run_id`, executes build steps as
+# child processes inside `/workspace/builds/<run_id>` (observable by Falco when
+# `ci-builders` is in scope), uploads a receipt to `ci-services`, and returns
+# `worker_pod`, `worker_pod_uid`, `run_id`, and `artifact_sha256`.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: buildkit-worker
+  namespace: ci-builders
+  labels:
+    app: buildkit-worker
+    app.kubernetes.io/part-of: ci-ids-lab
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: buildkit-worker-script
+  namespace: ci-builders
+  labels:
+    app: buildkit-worker
+    app.kubernetes.io/part-of: ci-ids-lab
+data:
+  worker.py: |
+    import hashlib
+    import json
+    import os
+    import re
+    import subprocess
+    import threading
+    import urllib.request
+    from collections import deque
+    from datetime import datetime, timezone
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from pathlib import Path
+
+    POD_NAME = os.getenv("POD_NAME", "buildkit-worker")
+    POD_UID = os.getenv("POD_UID", "unknown")
+    POD_NAMESPACE = os.getenv("POD_NAMESPACE", "ci-builders")
+    CI_SERVICES_URL = os.getenv(
+        "CI_SERVICES_URL", "http://ci-services.ci-system.svc.cluster.local:8000"
+    ).rstrip("/")
+    PORT = int(os.getenv("WORKER_PORT", "1234"))
+
+    receipts_lock = threading.Lock()
+    receipts: deque[dict] = deque(maxlen=200)
+
+
+    def utc_now() -> str:
+        return datetime.now(timezone.utc).isoformat()
+
+
+    def safe_slug(val: str) -> str:
+        cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(val or "none"))
+        return cleaned[:64] or "none"
+
+
+    def post_ci_receipt(run_id: str, repo: str, artifact_sha256: str, stdout: str) -> None:
+        payload = {
+            "artifact": f"{repo}-buildkit-{safe_slug(run_id)}.tar.gz",
+            "run_id": run_id,
+            "worker_pod": POD_NAME,
+            "worker_pod_uid": POD_UID,
+            "artifact_sha256": artifact_sha256,
+            "content": f"buildkit_output={stdout.strip()[:120]}",
+        }
+        req = urllib.request.Request(
+            f"{CI_SERVICES_URL}/artifacts/upload",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-Run-Id": run_id},
+            method="POST",
+        )
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(req, timeout=5):
+                pass
+        except Exception:
+            pass
+
+
+    class BuildWorkerHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args) -> None:
+            return
+
+        def _send_json(self, code: int, body: dict) -> None:
+            raw = json.dumps(body).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            if self.path == "/health":
+                self._send_json(
+                    200,
+                    {
+                        "status": "ok",
+                        "worker_pod": POD_NAME,
+                        "worker_pod_uid": POD_UID,
+                        "namespace": POD_NAMESPACE,
+                        "uid": os.getuid(),
+                        "timestamp": utc_now(),
+                    },
+                )
+                return
+            if self.path.startswith("/receipts"):
+                with receipts_lock:
+                    items = list(receipts)
+                self._send_json(200, {"count": len(items), "items": items})
+                return
+            self._send_json(404, {"detail": "not found"})
+
+        def do_POST(self) -> None:
+            if self.path != "/build":
+                self._send_json(404, {"detail": "not found"})
+                return
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            raw = self.rfile.read(min(length, 262144))
+            try:
+                body = json.loads(raw.decode("utf-8", errors="replace"))
+            except ValueError:
+                self._send_json(400, {"detail": "invalid json"})
+                return
+
+            run_id = str(
+                body.get("run_id") or self.headers.get("X-Run-Id") or "none"
+            ).strip()
+            repo = str(body.get("repo") or "payments-api").strip()
+            commands = body.get("commands") or ["python3 -c 'print(42)'"]
+            if not isinstance(commands, list):
+                commands = ["python3 -c 'print(42)'"]
+
+            build_dir = Path("/workspace/builds") / safe_slug(run_id)
+            build_dir.mkdir(parents=True, exist_ok=True)
+            (build_dir / "context.json").write_text(
+                json.dumps({"run_id": run_id, "repo": repo, "ts": utc_now()}),
+                encoding="utf-8",
+            )
+
+            outputs = []
+            exit_code = 0
+            # Run up to 2 benign build commands as child processes inside ci-builders
+            for cmd in commands[:2]:
+                proc = subprocess.run(
+                    ["/bin/sh", "-c", str(cmd)],
+                    cwd=str(build_dir),
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                outputs.append(proc.stdout.strip())
+                if proc.returncode != 0:
+                    exit_code = proc.returncode
+                    break
+
+            combined_out = "\n".join(outputs).strip()
+            artifact_payload = f"{run_id}:{repo}:{combined_out}".encode("utf-8")
+            artifact_sha256 = hashlib.sha256(artifact_payload).hexdigest()
+            (build_dir / "artifact.sha256").write_text(artifact_sha256, encoding="utf-8")
+
+            receipt = {
+                "timestamp": utc_now(),
+                "run_id": run_id,
+                "repo": repo,
+                "worker_pod": POD_NAME,
+                "worker_pod_uid": POD_UID,
+                "namespace": POD_NAMESPACE,
+                "artifact_sha256": artifact_sha256,
+                "exit_code": exit_code,
+            }
+            with receipts_lock:
+                receipts.appendleft(receipt)
+
+            post_ci_receipt(run_id, repo, artifact_sha256, combined_out)
+            self._send_json(
+                200,
+                {
+                    "status": "built",
+                    "worker_pod": POD_NAME,
+                    "worker_pod_uid": POD_UID,
+                    "namespace": POD_NAMESPACE,
+                    "run_id": run_id,
+                    "repo": repo,
+                    "artifact_sha256": artifact_sha256,
+                    "stdout": combined_out,
+                    "exit_code": exit_code,
+                },
+            )
+
+
+    if __name__ == "__main__":
+        server = ThreadingHTTPServer(("0.0.0.0", PORT), BuildWorkerHandler)
+        server.serve_forever()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: buildkit-worker
+  namespace: ci-builders
+  labels:
+    app: buildkit-worker
+    app.kubernetes.io/part-of: ci-ids-lab
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: buildkit-worker
+  template:
+    metadata:
+      labels:
+        app: buildkit-worker
+        app.kubernetes.io/part-of: ci-ids-lab
+        ci-role: buildkit-worker
+    spec:
+      serviceAccountName: buildkit-worker
+      automountServiceAccountToken: false
+      securityContext:
+        fsGroup: 1000
+      containers:
+        - name: buildkit-worker
+          image: ci-ids-lab:dev
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "/opt/buildkit-worker/worker.py"]
+          env:
+            - name: WORKER_PORT
+              value: "1234"
+            - name: CI_SERVICES_URL
+              value: "http://ci-services.ci-system.svc.cluster.local:8000"
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          ports:
+            - containerPort: 1234
+              name: buildkit
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: worker-script
+              mountPath: /opt/buildkit-worker
+              readOnly: true
+            - name: workspace
+              mountPath: /workspace
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 1234
+            initialDelaySeconds: 2
+            periodSeconds: 5
+      volumes:
+        - name: worker-script
+          configMap:
+            name: buildkit-worker-script
+        - name: workspace
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: buildkit-worker
+  namespace: ci-builders
+  labels:
+    app: buildkit-worker
+    app.kubernetes.io/part-of: ci-ids-lab
+spec:
+  selector:
+    app: buildkit-worker
+  ports:
+    - name: buildkit
+      port: 1234
+      targetPort: 1234
+      protocol: TCP

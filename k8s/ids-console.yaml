@@ -6,6 +6,7 @@ metadata:
   labels:
     app.kubernetes.io/part-of: ci-ids-lab
 ---
+# Namespace-scoped Role in ci-runners (least privilege; no ClusterRole).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -19,7 +20,7 @@ rules:
     verbs: ["create", "get", "list", "delete"]
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["get", "list", "delete"]
+    verbs: ["get", "list", "watch", "delete"]
   - apiGroups: [""]
     resources: ["pods/log"]
     verbs: ["get"]
@@ -35,6 +36,35 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: ids-console-runner-mgr
+subjects:
+  - kind: ServiceAccount
+    name: ids-console
+    namespace: ci-ids
+---
+# Read-only namespace-scoped Role in ci-builders for optional Lab 13 BuildKit pod watch/attribution.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ids-console-builder-reader
+  namespace: ci-builders
+  labels:
+    app.kubernetes.io/part-of: ci-ids-lab
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ids-console-builder-reader
+  namespace: ci-builders
+  labels:
+    app.kubernetes.io/part-of: ci-ids-lab
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ids-console-builder-reader
 subjects:
   - kind: ServiceAccount
     name: ids-console
@@ -68,12 +98,43 @@ spec:
           env:
             - name: RUNNER_NAMESPACE
               value: "ci-runners"
+            - name: BUILDER_NAMESPACE
+              value: "ci-builders"
             - name: RUNNER_IMAGE
               value: "ci-ids-lab:dev"
             - name: EGRESS_PROXY_URL
               value: "http://egress-proxy.ci-ids.svc.cluster.local:8001"
+            - name: CI_SERVICES_URL
+              value: "http://ci-services.ci-system.svc.cluster.local:8000"
             - name: ATTACKER_C2_URL
               value: "http://attacker-c2.ci-system.svc.cluster.local:9000"
+            - name: FALCO_HEALTH_URL
+              value: "http://falco-health.ci-ids.svc.cluster.local:8765/healthz"
+            - name: OPERATOR_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ci-ids-auth
+                  key: operator-token
+            - name: SENSOR_FALCO_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ci-ids-auth
+                  key: sensor-falco-token
+            - name: SENSOR_PROXY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ci-ids-auth
+                  key: sensor-proxy-token
+            - name: SENSOR_CISERVICES_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ci-ids-auth
+                  key: sensor-ciservices-token
+            - name: PROXY_CONTROL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ci-ids-auth
+                  key: proxy-control-token
           ports:
             - containerPort: 8000
               name: http

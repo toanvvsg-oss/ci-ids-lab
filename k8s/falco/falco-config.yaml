@@ -15,10 +15,23 @@ data:
     json_include_tags_property: true
     priority: notice
 
+    webserver:
+      enabled: true
+      listen_port: 8765
+      listen_address: "0.0.0.0"
+      k8s_healthz_endpoint: /healthz
+
+    # Note: Falco 0.45.2 HTTPOutput schema has additionalProperties=false and does
+    # not expose custom_headers. The DaemonSet overrides http_output.url via
+    # `-o http_output.url=http://falco:$(SENSOR_FALCO_TOKEN)@...` from Secret
+    # ci-ids-auth so libcurl sends authenticated HTTP Basic credentials (and
+    # ids-console accepts both X-Sensor-Token and HTTP Basic auth on /api/alerts/falco).
     http_output:
       enabled: true
       url: "http://ids-console.ci-ids.svc.cluster.local:8000/api/alerts/falco"
       user_agent: "falcosecurity/falco-ci-ids"
+      keep_alive: false
+      max_consecutive_timeouts: 5
 
     # Disable noisy upstream rules that shadow our CI-specific rules
     # (Falco stops at the first matching rule per syscall event).

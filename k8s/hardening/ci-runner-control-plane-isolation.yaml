@@ -1,0 +1,75 @@
+# Baseline Control-Plane Isolation NetworkPolicy for CI Runners (applied by default)
+#
+# Prevents pods in `ci-runners` from directly reaching IDS control-plane endpoints
+# in `ci-ids` (ids-console:8000, egress-proxy control:8001, falco-health:8765) while
+# keeping baseline classroom scenarios functional (CoreDNS:53, egress-proxy:3128,
+# ci-system direct paths for baseline comparisons, and optional ci-builders:1234).
+#
+# Scoped to pods WITHOUT `ci-netpol=enforced` so that when `ci-runner-egress-lockdown`
+# (k8s/hardening/ci-runner-networkpolicy.yaml) is applied to `ci-netpol=enforced` pods,
+# Kubernetes NetworkPolicy union rules do NOT widen enforced pods back to `ci-system`.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ci-runner-control-plane-isolation
+  namespace: ci-runners
+  labels:
+    app.kubernetes.io/part-of: ci-ids-lab
+spec:
+  podSelector:
+    matchExpressions:
+      - key: ci-netpol
+        operator: NotIn
+        values:
+          - enforced
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    # Allow DNS resolution via CoreDNS
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Allow ONLY the HTTP proxy data port (:3128) in ci-ids.
+    # Explicitly denies ids-console (:8000), egress-proxy control (:8001), and falco (:8765).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ci-ids
+          podSelector:
+            matchLabels:
+              app: egress-proxy
+      ports:
+        - protocol: TCP
+          port: 3128
+    # Allow baseline access to ci-system (ci-services and attacker-c2) so baseline
+    # vs. enforced NetworkPolicy comparisons (Lab 09) and raw-socket bypass labs work.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ci-system
+    # Allow optional remote BuildKit worker in ci-builders (Lab 13)
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ci-builders
+          podSelector:
+            matchLabels:
+              app: buildkit-worker
+      ports:
+        - protocol: TCP
+          port: 1234
+    # Allow legacy classroom K8s API recon exercise (:6443) without opening any ci-ids port
+    - ports:
+        - protocol: TCP
+          port: 6443

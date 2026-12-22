@@ -1,7 +1,9 @@
 import asyncio
+import base64
 import hashlib
 import json
 import os
+import secrets
 import struct
 import uuid
 from collections import deque
@@ -9,9 +11,28 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
 
-import httpx
-from fastapi import FastAPI, Request
-from fastapi.responses import PlainTextResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, PlainTextResponse
+from pydantic import BaseModel
+
+try:
+    from common.provenance import (
+        DEFAULT_BUILDER_ID,
+        get_default_builder_keypair_b64,
+        sign_artifact_statement,
+        verify_promotion,
+    )
+    from common.redaction import redact_obj, redact_text
+    from common.telemetry import AsyncAlertShipper
+except ImportError:
+    from services.common.provenance import (
+        DEFAULT_BUILDER_ID,
+        get_default_builder_keypair_b64,
+        sign_artifact_statement,
+        verify_promotion,
+    )
+    from services.common.redaction import redact_obj, redact_text
+    from services.common.telemetry import AsyncAlertShipper
 
 APP_MODE = os.getenv("APP_MODE", "ci").lower()
 TCP_C2_PORT = int(os.getenv("TCP_C2_PORT", "4444"))
@@ -19,6 +40,12 @@ DNS_C2_PORT = int(os.getenv("DNS_C2_PORT", "53"))
 IDS_CONSOLE_URL = os.getenv(
     "IDS_CONSOLE_URL", "http://ids-console.ci-ids.svc.cluster.local:8000"
 )
+SENSOR_CISERVICES_TOKEN = os.getenv(
+    "SENSOR_CISERVICES_TOKEN", "ci-ids-sensor-ciservices-token"
+)
+PROXY_CONTROL_TOKEN = os.getenv("PROXY_CONTROL_TOKEN", "ci-ids-proxy-control-token")
+PROXY_FORWARD_TOKEN = os.getenv("PROXY_FORWARD_TOKEN", "ci-ids-proxy-forward-token")
+TRUSTED_BUILDER_ID = os.getenv("TRUSTED_BUILDER_ID", DEFAULT_BUILDER_ID)
 
 CANONICAL_PAYMENTS_SOURCE = (
     "def charge(amount):\n    return {'status': 'ok', 'amount': amount}\n"
@@ -37,16 +64,51 @@ TAMPER_MARKERS = (
 DNS_EXFIL_SUFFIX = ".exfil.c2.local"
 
 artifacts_store: deque[dict[str, Any]] = deque(maxlen=200)
+receipts_store: deque[dict[str, Any]] = deque(maxlen=200)
 loot_store: deque[dict[str, Any]] = deque(maxlen=200)
 loot_epoch = 0
+
+alert_shipper = AsyncAlertShipper(
+    sensor_name="ci-services",
+    console_url=IDS_CONSOLE_URL,
+    sensor_token=SENSOR_CISERVICES_TOKEN,
+)
 
 
 def next_loot_id() -> str:
     return f"loot-{uuid.uuid4().hex[:10]}"
 
 
+def next_receipt_id() -> str:
+    return f"rcpt-{uuid.uuid4().hex[:10]}"
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def require_control_token(request: Request) -> None:
+    token = request.headers.get("x-control-token", "")
+    if not PROXY_CONTROL_TOKEN or not secrets.compare_digest(token, PROXY_CONTROL_TOKEN):
+        raise HTTPException(
+            status_code=401, detail="Unauthorized: valid X-Control-Token required"
+        )
+
+
+def resolve_client_identity(request: Request) -> tuple[str, bool]:
+    """Trust X-Forwarded-For ONLY when X-Proxy-Forward-Token matches PROXY_FORWARD_TOKEN."""
+    direct_ip = request.client.host if request.client else "unknown"
+    fwd_token = request.headers.get("x-proxy-forward-token", "")
+    forwarded_trusted = bool(
+        PROXY_FORWARD_TOKEN
+        and fwd_token
+        and secrets.compare_digest(fwd_token, PROXY_FORWARD_TOKEN)
+    )
+    if forwarded_trusted:
+        xff = request.headers.get("x-forwarded-for", "")
+        client_ip = xff.split(",", 1)[0].strip() or direct_ip
+        return client_ip, True
+    return direct_ip, False
 
 
 async def handle_c2_tcp_client(
@@ -105,13 +167,11 @@ def _parse_dns_question(data: bytes) -> tuple[str, int] | None:
         if length == 0:
             pos += 1
             break
-        # Handle DNS name compression pointers safely
         if (length & 0xC0) == 0xC0:
             if pos + 2 > len(data):
                 return None
             pos += 2
             break
-        # Reject RFC 1035 reserved label length bits and labels > 63 bytes
         if (length & 0xC0) in (0x40, 0x80) or length > 63:
             return None
         pos += 1
@@ -140,7 +200,6 @@ class DnsC2Protocol(asyncio.DatagramProtocol):
             return
         qname, question_end = parsed
 
-        # Minimal valid RFC 1035 NXDOMAIN response so clients finish immediately
         if self.transport is not None:
             tx_id = data[:2]
             flags = 0x8183  # QR=1, RD=1, RA=1, RCODE=3 (NXDOMAIN)
@@ -171,12 +230,10 @@ class DnsC2Protocol(asyncio.DatagramProtocol):
             )
 
 
-async def emit_integrity_alert(alert: dict[str, Any]) -> None:
-    try:
-        async with httpx.AsyncClient(timeout=3.0) as client:
-            await client.post(f"{IDS_CONSOLE_URL}/api/alerts/integrity", json=alert)
-    except Exception:
-        pass
+async def emit_integrity_alert(alert: dict[str, Any]) -> bool:
+    return await alert_shipper.deliver_now(
+        f"{IDS_CONSOLE_URL.rstrip('/')}/api/alerts/integrity", redact_obj(alert)
+    )
 
 
 @asynccontextmanager
@@ -191,9 +248,13 @@ async def lifespan(_: FastAPI):
         dns_transport, _ = await loop.create_datagram_endpoint(
             DnsC2Protocol, local_addr=("0.0.0.0", DNS_C2_PORT)
         )
+    else:
+        alert_shipper.start()
     try:
         yield
     finally:
+        if APP_MODE != "attacker":
+            await alert_shipper.stop()
         if tcp_server is not None:
             tcp_server.close()
             await tcp_server.wait_closed()
@@ -204,12 +265,79 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title=f"CI Lab Service ({APP_MODE})", lifespan=lifespan)
 
 
+class SignArtifactRequest(BaseModel):
+    artifact_name: str | None = None
+    artifact: str | None = None
+    artifact_b64: str | None = None
+    artifact_bytes_b64: str | None = None
+    content: str | None = None
+    revision: str = "a1b2c3d4e5f6"
+    builder_id: str | None = None
+    private_key_b64: str | None = None
+
+
+class PromoteArtifactRequest(BaseModel):
+    artifact_b64: str | None = None
+    artifact_bytes_b64: str | None = None
+    content: str | None = None
+    envelope: dict[str, Any] | None = None
+    expected_revision: str = "a1b2c3d4e5f6"
+    expected_builder_id: str | None = None
+    public_key_b64: str | None = None
+
+
+def _decode_artifact_payload(
+    artifact_b64: str | None,
+    content: str | None,
+    artifact_bytes_b64: str | None = None,
+) -> bytes:
+    raw_b64 = artifact_b64 if artifact_b64 is not None else artifact_bytes_b64
+    if raw_b64 is not None:
+        try:
+            return base64.b64decode(raw_b64, validate=True)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=400, detail=f"Invalid base64 artifact payload: {exc}"
+            ) from exc
+    if content is not None:
+        return content.encode("utf-8")
+    raise HTTPException(
+        status_code=400,
+        detail="One of 'artifact_b64', 'artifact_bytes_b64', or 'content' must be provided",
+    )
+
+
 @app.get("/health")
 async def health() -> dict[str, Any]:
     return {"status": "ok", "mode": APP_MODE, "timestamp": utc_now()}
 
 
+@app.get("/api/health/delivery")
+async def delivery_health() -> dict[str, Any]:
+    if APP_MODE == "attacker":
+        return {"sensor_name": "attacker-c2", "status": "n/a", "mode": APP_MODE}
+    return alert_shipper.snapshot()
+
+
 # ---------------- Internal CI Services (APP_MODE=ci) ----------------
+
+
+@app.get("/ping")
+async def ping_receiver(request: Request, run_id: str | None = None) -> dict[str, Any]:
+    client_ip, forwarded_trusted = resolve_client_identity(request)
+    effective_run_id = (run_id or request.headers.get("x-run-id") or "").strip()
+    receipt = {
+        "id": next_receipt_id(),
+        "timestamp": utc_now(),
+        "client_ip": client_ip,
+        "forwarded_trusted": forwarded_trusted,
+        "run_id": effective_run_id,
+        "path": "/ping",
+        "method": "GET",
+        "bytes_received": 0,
+    }
+    receipts_store.appendleft(receipt)
+    return {"status": "ok", "receipt": receipt}
 
 
 @app.get("/git/checkout")
@@ -227,15 +355,18 @@ async def git_checkout(repo: str = "payments-api", ref: str = "main") -> dict[st
 
 @app.post("/artifacts/upload")
 async def upload_artifact(request: Request) -> dict[str, Any]:
-    body = (await request.body()).decode("utf-8", errors="replace")
-    xff = request.headers.get("x-forwarded-for", "")
-    client_ip = xff.split(",", 1)[0].strip() or (
-        request.client.host if request.client else "unknown"
-    )
+    raw_body = await request.body()
+    body = raw_body.decode("utf-8", errors="replace")
+    client_ip, forwarded_trusted = resolve_client_identity(request)
     reasons: list[str] = []
     artifact_name = "unknown"
     expected_sha256 = EXPECTED_PAYMENTS_SHA256
     actual_sha256: str | None = None
+    run_id = (
+        request.headers.get("x-run-id")
+        or request.query_params.get("run_id")
+        or ""
+    ).strip()
 
     try:
         parsed = json.loads(body)
@@ -244,6 +375,8 @@ async def upload_artifact(request: Request) -> dict[str, Any]:
 
     if isinstance(parsed, dict):
         artifact_name = str(parsed.get("artifact", "unknown"))
+        if not run_id and parsed.get("run_id"):
+            run_id = str(parsed["run_id"]).strip()
         raw_actual = parsed.get("source_sha256")
         if raw_actual is not None and str(raw_actual).strip():
             actual_sha256 = str(raw_actual).strip()
@@ -257,48 +390,166 @@ async def upload_artifact(request: Request) -> dict[str, Any]:
                     reasons.append("TAMPER_MARKER_DETECTED")
 
     tampered = len(reasons) > 0
+    ts = utc_now()
     entry = {
-        "timestamp": utc_now(),
+        "timestamp": ts,
         "client_ip": client_ip,
-        "artifact": artifact_name,
-        "size_bytes": len(body.encode("utf-8")),
+        "forwarded_trusted": forwarded_trusted,
+        "run_id": run_id,
+        "artifact": redact_text(artifact_name),
+        "size_bytes": len(raw_body),
+        "body_sha256": hashlib.sha256(raw_body).hexdigest(),
         "tampered": tampered,
+        "approved": False,  # Storing a build sample NEVER implies release approval
         "reasons": reasons,
         "expected_sha256": expected_sha256 if tampered or actual_sha256 else None,
         "actual_sha256": actual_sha256,
-        "preview": body[:500],
+        "preview": redact_text(body[:500]),
     }
     artifacts_store.appendleft(entry)
 
-    if tampered:
-        alert_payload = {
-            "timestamp": entry["timestamp"],
-            "source": "ci-services",
-            "rule": "CI Artifact Integrity / Provenance Mismatch",
-            "severity": "Critical",
-            "source_ip": client_ip,
-            "artifact": artifact_name,
-            "expected_sha256": expected_sha256,
-            "actual_sha256": actual_sha256,
-            "reasons": reasons,
-            "output": (
-                f"Artifact integrity violation for {artifact_name} from {client_ip}: "
-                f"reasons={','.join(reasons)} "
-                f"expected={expected_sha256[:12]} "
-                f"actual={(actual_sha256[:12] if actual_sha256 else 'n/a')}"
-            ),
-        }
-        asyncio.create_task(emit_integrity_alert(alert_payload))
+    receipt = {
+        "id": next_receipt_id(),
+        "timestamp": ts,
+        "client_ip": client_ip,
+        "forwarded_trusted": forwarded_trusted,
+        "run_id": run_id,
+        "path": "/artifacts/upload",
+        "method": "POST",
+        "bytes_received": len(raw_body),
+        "artifact": entry["artifact"],
+        "tampered": tampered,
+        "approved": False,
+    }
+    receipts_store.appendleft(receipt)
 
-    return {"status": "stored", "tampered": tampered, "artifact": entry}
+    if tampered:
+        alert_payload = redact_obj(
+            {
+                "timestamp": ts,
+                "source": "ci-services",
+                "rule": "CI Artifact Integrity / Provenance Mismatch",
+                "severity": "Critical",
+                "source_ip": client_ip,
+                "forwarded_trusted": forwarded_trusted,
+                "run_id": run_id,
+                "artifact": entry["artifact"],
+                "expected_sha256": expected_sha256,
+                "actual_sha256": actual_sha256,
+                "reasons": reasons,
+                "output": redact_text(
+                    f"Artifact integrity violation for {entry['artifact']} from {client_ip}: "
+                    f"reasons={','.join(reasons)} "
+                    f"expected={expected_sha256[:12]} "
+                    f"actual={(actual_sha256[:12] if actual_sha256 else 'n/a')}"
+                ),
+            }
+        )
+        alert_shipper.enqueue(
+            f"{IDS_CONSOLE_URL.rstrip('/')}/api/alerts/integrity", alert_payload
+        )
+
+    return {
+        "status": "stored",
+        "tampered": tampered,
+        "approved": False,
+        "artifact": entry,
+        "receipt": receipt,
+    }
+
+
+@app.get("/artifacts/public-key")
+async def get_builder_public_key() -> dict[str, Any]:
+    _, pub_b64 = get_default_builder_keypair_b64()
+    return {
+        "builder_id": TRUSTED_BUILDER_ID,
+        "public_key_b64": pub_b64,
+        "algorithm": "Ed25519",
+        "format": "raw-32-bytes-base64",
+    }
+
+
+@app.post("/artifacts/sign")
+async def sign_artifact(req: SignArtifactRequest, request: Request) -> dict[str, Any]:
+    require_control_token(request)
+    artifact_bytes = _decode_artifact_payload(
+        req.artifact_b64, req.content, req.artifact_bytes_b64
+    )
+    artifact_name = (req.artifact_name or req.artifact or "payments-api.tar.gz").strip()
+    default_priv_b64, default_pub_b64 = get_default_builder_keypair_b64()
+    priv_b64 = req.private_key_b64 or default_priv_b64
+    builder_id = (req.builder_id or TRUSTED_BUILDER_ID).strip()
+
+    envelope = sign_artifact_statement(
+        artifact_bytes=artifact_bytes,
+        artifact_name=artifact_name,
+        revision=req.revision,
+        builder_id=builder_id,
+        private_key_b64=priv_b64,
+    )
+    return {
+        "artifact_name": artifact_name,
+        "revision": req.revision,
+        "builder_id": builder_id,
+        "sha256": hashlib.sha256(artifact_bytes).hexdigest(),
+        "public_key_b64": default_pub_b64 if req.private_key_b64 is None else None,
+        "envelope": envelope,
+    }
+
+
+@app.post("/artifacts/promote")
+async def promote_artifact(req: PromoteArtifactRequest, request: Request) -> JSONResponse:
+    """Fail-closed SLSA v1.2-aligned Ed25519 DSSE promotion gate (independent of artifacts_store)."""
+    require_control_token(request)
+    artifact_bytes = _decode_artifact_payload(
+        req.artifact_b64, req.content, req.artifact_bytes_b64
+    )
+    _, default_pub_b64 = get_default_builder_keypair_b64()
+    verify_pub_b64 = req.public_key_b64 or default_pub_b64
+    expected_builder = (req.expected_builder_id or TRUSTED_BUILDER_ID).strip()
+
+    verdict = verify_promotion(
+        artifact_bytes=artifact_bytes,
+        envelope=req.envelope,
+        expected_revision=req.expected_revision,
+        expected_builder_id=expected_builder,
+        public_key_b64=verify_pub_b64,
+    )
+    status_code = 200 if verdict["approved"] else 422
+    return JSONResponse(status_code=status_code, content=verdict)
 
 
 @app.get("/api/artifacts")
-async def list_artifacts() -> dict[str, Any]:
-    return {"count": len(artifacts_store), "items": list(artifacts_store)}
+async def list_artifacts(limit: int = 100) -> dict[str, Any]:
+    items = list(artifacts_store)[:limit]
+    return {"count": len(items), "items": items}
+
+
+@app.post("/api/artifacts/clear")
+async def clear_artifacts(request: Request) -> dict[str, Any]:
+    require_control_token(request)
+    artifacts_store.clear()
+    return {"status": "cleared"}
+
+
+@app.get("/api/receipts")
+async def list_receipts(run_id: str | None = None, limit: int = 100) -> dict[str, Any]:
+    items = list(receipts_store)
+    if run_id:
+        items = [r for r in items if r.get("run_id") == run_id]
+    items = items[:limit]
+    return {"count": len(items), "items": items}
+
+
+@app.post("/api/receipts/clear")
+async def clear_receipts(request: Request) -> dict[str, Any]:
+    require_control_token(request)
+    receipts_store.clear()
+    return {"status": "cleared"}
 
 
 # ---------------- Simulated Attacker C2 (APP_MODE=attacker) ----------------
+# Intentional separate synthetic receiver display for classroom exfil verification.
 
 
 @app.post("/exfil")
@@ -341,7 +592,8 @@ async def list_loot() -> dict[str, Any]:
 
 
 @app.post("/api/loot/clear")
-async def clear_loot() -> dict[str, Any]:
+async def clear_loot(request: Request) -> dict[str, Any]:
+    require_control_token(request)
     global loot_epoch
     loot_epoch += 1
     loot_store.clear()

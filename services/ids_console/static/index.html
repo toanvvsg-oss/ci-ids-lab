@@ -20,12 +20,14 @@
       --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     }
     * { box-sizing: border-box; }
-    body {
+    html, body {
       margin: 0;
+      max-width: 100%;
       background: var(--bg);
       color: var(--text);
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       line-height: 1.45;
+      overflow-wrap: anywhere;
     }
     header {
       display: flex;
@@ -33,33 +35,54 @@
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      padding: 16px 24px;
+      padding: 14px 20px;
       background: var(--panel);
       border-bottom: 1px solid var(--border);
     }
-    header h1 { margin: 0; font-size: 1.15rem; letter-spacing: 0.02em; }
-    .subtitle { color: var(--muted); font-size: 0.85rem; }
-    .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    .header-title { min-width: 0; flex: 1 1 280px; }
+    header h1 { margin: 0; font-size: 1.1rem; letter-spacing: 0.02em; }
+    .subtitle { color: var(--muted); font-size: 0.82rem; margin-top: 2px; }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; min-width: 0; }
     .pill {
       display: inline-flex;
+      flex-wrap: wrap;
       align-items: center;
-      gap: 8px;
-      padding: 6px 12px;
+      gap: 6px;
+      padding: 5px 10px;
       border-radius: 999px;
       background: var(--panel-alt);
       border: 1px solid var(--border);
-      font-size: 0.82rem;
+      font-size: 0.8rem;
+      max-width: 100%;
     }
+    .auth-pill {
+      border-radius: 10px;
+      padding: 6px 10px;
+    }
+    .auth-input {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-size: 0.8rem;
+      font-family: var(--mono);
+      width: 160px;
+      max-width: 100%;
+      min-width: 0;
+    }
+    .auth-input:focus { outline: none; border-color: var(--accent); }
     button {
       cursor: pointer;
       border: 1px solid var(--border);
       background: var(--panel-alt);
       color: var(--text);
-      padding: 7px 12px;
+      padding: 7px 11px;
       border-radius: 6px;
-      font-size: 0.82rem;
+      font-size: 0.8rem;
       font-weight: 600;
       transition: border-color 0.15s, background 0.15s;
+      max-width: 100%;
     }
     button:hover { border-color: var(--accent); background: #1e2c47; }
     button.primary { background: #0369a1; border-color: #0284c7; }
@@ -68,33 +91,112 @@
     button.danger:hover { background: #991b1b; }
     button.active-green { background: #14532d; border-color: #22c55e; color: #bbf7d0; }
     button.active-red { background: #7f1d1d; border-color: #ef4444; color: #fecaca; }
+
+    .health-strip {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 20px;
+      background: #0f1625;
+      border-bottom: 1px solid var(--border);
+      font-size: 0.78rem;
+    }
+    .sensor-chip {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      font-family: var(--mono);
+      font-size: 0.74rem;
+      max-width: 100%;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      display: inline-block;
+      flex: 0 0 auto;
+    }
+    .dot-healthy { background: var(--green); box-shadow: 0 0 6px rgba(34, 197, 94, 0.7); }
+    .dot-degraded { background: var(--amber); box-shadow: 0 0 6px rgba(245, 158, 11, 0.7); }
+    .dot-unhealthy { background: var(--red); box-shadow: 0 0 6px rgba(239, 68, 68, 0.7); }
+    .dot-unknown { background: var(--muted); }
+
+    .banner {
+      margin: 12px 20px 0;
+      padding: 10px 14px;
+      border-radius: 8px;
+      font-size: 0.82rem;
+      border: 1px solid;
+      display: none;
+    }
+    .banner.show { display: block; }
+    .banner-warn {
+      background: rgba(245, 158, 11, 0.14);
+      border-color: rgba(245, 158, 11, 0.5);
+      color: #fde68a;
+    }
+    .banner-auth {
+      background: rgba(56, 189, 248, 0.12);
+      border-color: rgba(56, 189, 248, 0.45);
+      color: #bae6fd;
+    }
+
     main {
       display: grid;
-      grid-template-columns: 360px 1fr;
+      grid-template-columns: minmax(0, 360px) minmax(0, 1fr);
       gap: 16px;
-      padding: 16px 24px 32px;
+      padding: 16px 20px 32px;
       max-width: 1600px;
       margin: 0 auto;
     }
-    @media (max-width: 1080px) { main { grid-template-columns: 1fr; } }
-    .stack { display: flex; flex-direction: column; gap: 16px; }
+    @media (max-width: 1080px) { main { grid-template-columns: minmax(0, 1fr); } }
+    .stack { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
     .card {
       background: var(--panel);
       border: 1px solid var(--border);
       border-radius: 10px;
       overflow: hidden;
+      min-width: 0;
     }
     .card-header {
       display: flex;
+      flex-wrap: wrap;
       justify-content: space-between;
       align-items: center;
+      gap: 8px;
       padding: 11px 14px;
       background: var(--panel-alt);
       border-bottom: 1px solid var(--border);
-      font-size: 0.88rem;
+      font-size: 0.86rem;
       font-weight: 700;
     }
-    .card-body { padding: 12px 14px; }
+    .card-body { padding: 12px 14px; min-width: 0; }
+    .launcher-selectors {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .field { display: flex; flex-direction: column; gap: 4px; font-size: 0.76rem; color: var(--muted); min-width: 0; }
+    select.ctrl-select {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      cursor: pointer;
+      width: 100%;
+      min-width: 0;
+    }
+    select.ctrl-select:focus { outline: none; border-color: var(--accent); }
     .scenario-btn {
       width: 100%;
       text-align: left;
@@ -105,30 +207,34 @@
       gap: 3px;
     }
     .scenario-btn:last-child { margin-bottom: 0; }
-    .scenario-title { font-size: 0.86rem; font-weight: 700; }
-    .scenario-desc { font-size: 0.76rem; color: var(--muted); font-weight: 400; }
+    .scenario-title { font-size: 0.85rem; font-weight: 700; }
+    .scenario-desc { font-size: 0.75rem; color: var(--muted); font-weight: 400; }
     .badge {
       display: inline-block;
-      padding: 2px 7px;
+      padding: 2px 6px;
       border-radius: 4px;
-      font-size: 0.72rem;
+      font-size: 0.7rem;
       font-weight: 700;
       font-family: var(--mono);
       text-transform: uppercase;
+      vertical-align: middle;
     }
-    .b-critical { background: rgba(239, 68, 68, 0.2); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.4); }
-    .b-warning { background: rgba(245, 158, 11, 0.2); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.4); }
-    .b-falco { background: rgba(168, 85, 247, 0.2); color: #d8b4fe; border: 1px solid rgba(168, 85, 247, 0.4); }
-    .b-egress { background: rgba(56, 189, 248, 0.2); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.4); }
+    .b-critical { background: rgba(239, 68, 68, 0.2); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.45); }
+    .b-warning { background: rgba(245, 158, 11, 0.2); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.45); }
+    .b-falco { background: rgba(168, 85, 247, 0.2); color: #d8b4fe; border: 1px solid rgba(168, 85, 247, 0.45); }
+    .b-egress { background: rgba(56, 189, 248, 0.2); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.45); }
     .b-ci-services { background: rgba(20, 184, 166, 0.2); color: #5eead4; border: 1px solid rgba(20, 184, 166, 0.45); }
     .b-ids-console { background: rgba(225, 29, 72, 0.24); color: #fda4af; border: 1px solid rgba(244, 63, 94, 0.6); }
-    .b-ok { background: rgba(34, 197, 94, 0.18); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.35); }
+    .b-ok { background: rgba(34, 197, 94, 0.18); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.4); }
+    .b-muted { background: rgba(148, 163, 184, 0.15); color: #cbd5e1; border: 1px solid rgba(148, 163, 184, 0.35); }
+    .badge-row { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; }
     .alert-item, .list-item {
       border: 1px solid var(--border);
       background: #0e1524;
       border-radius: 8px;
       padding: 10px 12px;
       margin-bottom: 8px;
+      min-width: 0;
     }
     .alert-top {
       display: flex;
@@ -137,9 +243,26 @@
       align-items: center;
       gap: 6px;
       margin-bottom: 5px;
+      min-width: 0;
     }
-    .alert-output { font-family: var(--mono); font-size: 0.78rem; color: #cbd5e1; word-break: break-word; }
-    .meta { font-family: var(--mono); font-size: 0.74rem; color: var(--muted); }
+    .alert-output { font-family: var(--mono); font-size: 0.76rem; color: #cbd5e1; overflow-wrap: anywhere; }
+    .meta { font-family: var(--mono); font-size: 0.72rem; color: var(--muted); overflow-wrap: anywhere; }
+    .meta-line { margin-top: 4px; }
+    .timing-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+      gap: 6px;
+      margin: 6px 0;
+      padding: 6px 8px;
+      background: #090e1a;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-family: var(--mono);
+      font-size: 0.72rem;
+    }
+    .timing-label { color: var(--muted); display: block; font-size: 0.66rem; text-transform: uppercase; }
+    .timing-val { color: var(--text); font-weight: 700; }
+    .timing-unknown { color: #fcd34d; }
     details summary { cursor: pointer; font-size: 0.75rem; color: var(--accent); margin-top: 6px; }
     pre {
       margin: 6px 0 0;
@@ -148,39 +271,49 @@
       border: 1px solid var(--border);
       border-radius: 6px;
       font-family: var(--mono);
-      font-size: 0.73rem;
+      font-size: 0.72rem;
       overflow-x: auto;
       max-height: 220px;
       white-space: pre-wrap;
+      overflow-wrap: anywhere;
     }
-    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
-    @media (max-width: 900px) { .grid-2 { grid-template-columns: 1fr; } }
+    .grid-2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+    @media (max-width: 900px) {
+      .grid-2 { grid-template-columns: minmax(0, 1fr); }
+      header { padding: 12px; }
+      .health-strip { padding: 8px 12px; }
+      .banner { margin: 10px 12px 0; }
+      main { padding: 12px 12px 28px; grid-template-columns: minmax(0, 1fr); }
+      .launcher-selectors { grid-template-columns: 1fr; }
+      .controls { width: 100%; }
+      .auth-pill { width: 100%; border-radius: 8px; }
+      .auth-input { flex: 1 1 140px; width: auto; min-height: 38px; }
+      button, select.ctrl-select { min-height: 38px; }
+      .pill { width: 100%; justify-content: space-between; }
+    }
     .scroll-box { max-height: 390px; overflow-y: auto; }
-    label.toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 0.82rem; cursor: pointer; }
-    select.stage-select {
-      background: var(--panel);
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 5px;
-      padding: 3px 6px;
-      font-size: 0.78rem;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    select.stage-select:focus { outline: none; border-color: var(--accent); }
+    label.toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 0.8rem; cursor: pointer; }
   </style>
 </head>
 <body>
   <header>
-    <div>
+    <div class="header-title">
       <h1>CI/CD Intrusion Detection System (IDS) Glass-Box Console</h1>
-      <div class="subtitle">Layer 1: Falco eBPF (<code>ci-runners</code>) &nbsp;|&nbsp; Layer 2: Egress Proxy (<code>:3128</code>) &nbsp;|&nbsp; Layer 3: <code>ci-services</code> Provenance &amp; Correlation &nbsp;|&nbsp; Response: Auto-Quarantine</div>
+      <div class="subtitle">Layer 1: Falco eBPF (<code>ci-runners</code> / <code>ci-builders</code>) &nbsp;|&nbsp; Layer 2: Egress Proxy (<code>:3128</code>) &nbsp;|&nbsp; Layer 3: <code>ci-services</code> Provenance &amp; Correlation &nbsp;|&nbsp; Response: Auto-Quarantine</div>
     </div>
     <div class="controls">
+      <div class="pill auth-pill" aria-label="Operator Authentication">
+        <span id="auth-badge" class="badge b-warning">Read-Only</span>
+        <input id="auth-token-input" class="auth-input" type="password" autocomplete="off" placeholder="Operator token" aria-label="Operator token" />
+        <button id="btn-signin" onclick="signIn()">Sign In</button>
+        <button id="btn-signout" onclick="signOut()" style="display:none;">Sign Out</button>
+      </div>
       <div class="pill">
         <span>Egress Proxy:</span>
-        <button id="btn-mode-detect" onclick="setProxyMode('detect')">IDS (Detect)</button>
-        <button id="btn-mode-block" onclick="setProxyMode('block')">IPS (Block)</button>
+        <div class="controls" style="gap:6px;width:auto;">
+          <button id="btn-mode-detect" onclick="setProxyMode('detect')">IDS (Detect)</button>
+          <button id="btn-mode-block" onclick="setProxyMode('block')">IPS (Block)</button>
+        </div>
       </div>
       <div class="pill">
         <span>Auto-Quarantine:</span>
@@ -190,24 +323,42 @@
     </div>
   </header>
 
+  <section class="health-strip" id="sensor-health-strip" aria-label="Sensor Health">
+    <span class="meta">Sensors:</span>
+    <span class="sensor-chip" id="chip-falco"><span class="dot dot-unknown"></span><span>Falco: loading</span></span>
+    <span class="sensor-chip" id="chip-egress-proxy"><span class="dot dot-unknown"></span><span>Egress Proxy: loading</span></span>
+    <span class="sensor-chip" id="chip-ci-services"><span class="dot dot-unknown"></span><span>CI Services: loading</span></span>
+    <span id="overall-health-badge" class="badge b-muted">unknown</span>
+  </section>
+
+  <div id="stale-banner" class="banner banner-warn" role="alert">
+    <strong>Inconclusive / Stale Telemetry:</strong> One or more sensors are degraded, unhealthy, or have delivery failures/drops. Do not interpret "0 alerts" as a clean build until sensor health recovers.
+  </div>
+  <div id="auth-banner" class="banner banner-auth" role="status"></div>
+
   <main>
     <div class="stack">
       <div class="card">
-        <div class="card-header" style="flex-wrap:wrap;gap:8px;">
+        <div class="card-header">
           <span>1. Launch CI Runner Job</span>
-          <div class="controls" style="gap:8px;">
-            <label class="toggle">Stage
-              <select id="sel-stage" class="stage-select">
-                <option value="pr">PR</option>
+        </div>
+        <div class="card-body">
+          <div class="launcher-selectors">
+            <label class="field">Profile
+              <select id="sel-profile" class="ctrl-select">
+                <option value="hardened" selected>Hardened (Safe Default)</option>
+                <option value="legacy">Legacy (Classroom Secrets)</option>
+              </select>
+            </label>
+            <label class="field">Stage
+              <select id="sel-stage" class="ctrl-select">
+                <option value="pr" selected>PR</option>
                 <option value="release">Release</option>
               </select>
             </label>
-            <label class="toggle"><input type="checkbox" id="chk-hardened" /> Hardened Pod</label>
           </div>
-        </div>
-        <div class="card-body">
           <div id="scenario-list"></div>
-          <div id="launch-status" class="meta" style="margin-top:8px;"></div>
+          <div id="launch-status" class="meta meta-line"></div>
         </div>
       </div>
 
@@ -224,7 +375,7 @@
       <div class="card">
         <div class="card-header">
           <span>3. Unified Security Alerts (Falco + Egress Proxy + CI Services + Correlation)</span>
-          <div class="controls">
+          <div class="controls" style="width:auto;">
             <label class="toggle"><input type="checkbox" id="chk-ci-only" checked onchange="refreshAll()" /> CI Rules Only</label>
             <span class="meta" id="alerts-count">0 alerts</span>
           </div>
@@ -260,16 +411,116 @@
   <script>
     let proxyMode = "detect";
     let autoQuarantine = false;
-
+    let isAuthenticated = false;
     let SCENARIOS = [];
 
     function esc(s) {
       return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
     }
 
+    function shortUid(uid) {
+      if (!uid) return "n/a";
+      return String(uid).slice(0, 8);
+    }
+
+    function showAuthBanner(msg) {
+      const el = document.getElementById("auth-banner");
+      if (!msg) {
+        el.textContent = "";
+        el.classList.remove("show");
+        return;
+      }
+      el.textContent = msg;
+      el.classList.add("show");
+    }
+
+    function handleUnauthorized(actionLabel) {
+      isAuthenticated = false;
+      updateAuthUI(false);
+      showAuthBanner(`${actionLabel || "Action"} requires operator authentication (HTTP 401). Paste the token from "make operator-token" and click Sign In.`);
+    }
+
+    function updateAuthUI(authed) {
+      isAuthenticated = !!authed;
+      const badge = document.getElementById("auth-badge");
+      const input = document.getElementById("auth-token-input");
+      const signInBtn = document.getElementById("btn-signin");
+      const signOutBtn = document.getElementById("btn-signout");
+      if (isAuthenticated) {
+        badge.textContent = "Authenticated";
+        badge.className = "badge b-ok";
+        input.style.display = "none";
+        signInBtn.style.display = "none";
+        signOutBtn.style.display = "inline-block";
+      } else {
+        badge.textContent = "Read-Only";
+        badge.className = "badge b-warning";
+        input.style.display = "inline-block";
+        signInBtn.style.display = "inline-block";
+        signOutBtn.style.display = "none";
+      }
+    }
+
+    async function apiFetch(url, options = {}) {
+      const opts = Object.assign({ credentials: "same-origin" }, options);
+      return fetch(url, opts);
+    }
+
+    async function checkAuthStatus() {
+      try {
+        const res = await apiFetch("/api/auth/status");
+        if (!res.ok) {
+          updateAuthUI(false);
+          return;
+        }
+        const data = await res.json();
+        updateAuthUI(!!data.authenticated);
+        if (data.authenticated) showAuthBanner("");
+      } catch (e) {
+        updateAuthUI(false);
+      }
+    }
+
+    async function signIn() {
+      const input = document.getElementById("auth-token-input");
+      const token = input.value.trim();
+      if (!token) {
+        showAuthBanner('Enter the operator token first (run "make operator-token" in your terminal).');
+        return;
+      }
+      try {
+        const res = await apiFetch("/api/auth/session", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token }),
+        });
+        input.value = "";
+        if (res.ok) {
+          updateAuthUI(true);
+          showAuthBanner("");
+          await refreshAll();
+        } else {
+          let detail = `HTTP ${res.status}`;
+          try { const d = await res.json(); if (d.detail) detail = d.detail; } catch (_) {}
+          updateAuthUI(false);
+          showAuthBanner(`Sign in failed (${detail}). Fetch the current token with "make operator-token".`);
+        }
+      } catch (e) {
+        showAuthBanner(`Sign in request failed: ${e.message || e}`);
+      }
+    }
+
+    async function signOut() {
+      try {
+        await apiFetch("/api/auth/logout", { method: "POST" });
+      } catch (_) {}
+      updateAuthUI(false);
+      showAuthBanner("Signed out. Console is now in Read-Only mode.");
+    }
+
     async function loadScenarios() {
       try {
-        const res = await fetch("/api/scenarios");
+        const res = await apiFetch("/api/scenarios");
         const data = await res.json();
         SCENARIOS = Object.entries(data.scenarios || {}).map(([id, meta]) => ({
           id,
@@ -290,6 +541,80 @@
       return "b-warning";
     }
 
+    function attributionBadgeClass(status) {
+      const s = String(status || "").toLowerCase();
+      if (s === "resolved") return "b-ok";
+      if (s === "ambiguous") return "b-warning";
+      if (s === "unresolved") return "b-critical";
+      return "b-muted";
+    }
+
+    function quarantineStateClass(state) {
+      const s = String(state || "").toLowerCase();
+      if (s === "terminated") return "b-ok";
+      if (s === "delete_accepted" || s === "delete_accepted_exit_unconfirmed" || s === "retryable_error") return "b-warning";
+      if (s === "terminal_error") return "b-critical";
+      return "b-egress";
+    }
+
+    function sensorDotClass(status) {
+      const s = String(status || "").toLowerCase();
+      if (s === "healthy") return "dot-healthy";
+      if (s === "degraded") return "dot-degraded";
+      if (s === "unhealthy") return "dot-unhealthy";
+      return "dot-unknown";
+    }
+
+    function sensorBadgeClass(status) {
+      const s = String(status || "").toLowerCase();
+      if (s === "healthy") return "b-ok";
+      if (s === "degraded") return "b-warning";
+      if (s === "unhealthy") return "b-critical";
+      return "b-muted";
+    }
+
+    function renderSensorHealth(data) {
+      const labels = [
+        { key: "falco", elId: "chip-falco", label: "Falco" },
+        { key: "egress-proxy", elId: "chip-egress-proxy", label: "Egress Proxy" },
+        { key: "ci-services", elId: "chip-ci-services", label: "CI Services" },
+      ];
+      const sensorsMap = {};
+      if (Array.isArray(data?.sensors)) {
+        for (const item of data.sensors) {
+          if (item && item.sensor_name) sensorsMap[item.sensor_name] = item;
+          else if (item && item.name) sensorsMap[item.name] = item;
+        }
+      } else if (data?.sensors && typeof data.sensors === "object") {
+        Object.assign(sensorsMap, data.sensors);
+      }
+
+      let anyProblem = false;
+      for (const info of labels) {
+        const chip = document.getElementById(info.elId);
+        const s = sensorsMap[info.key] || {};
+        const status = s.status || "unknown";
+        const failures = Number(s.failures ?? 0);
+        const drops = Number(s.dropped ?? s.drops ?? 0);
+        if (status !== "healthy" || failures > 0 || drops > 0) anyProblem = true;
+        const extra = (failures > 0 || drops > 0) ? ` fail:${failures} drop:${drops}` : (s.stale ? " stale" : "");
+        chip.innerHTML = `<span class="dot ${sensorDotClass(status)}"></span><span>${esc(info.label)}: ${esc(status)}${esc(extra)}</span>`;
+      }
+
+      const overall = data?.overall || (anyProblem ? "degraded" : "healthy");
+      const fresh = data?.fresh_for_clean_verdict;
+      const overallBadge = document.getElementById("overall-health-badge");
+      overallBadge.textContent = overall;
+      overallBadge.className = `badge ${sensorBadgeClass(overall)}`;
+
+      const banner = document.getElementById("stale-banner");
+      if (overall !== "healthy" || fresh === false || anyProblem) {
+        banner.classList.add("show");
+      } else {
+        banner.classList.remove("show");
+      }
+    }
+
     function renderScenarioButtons() {
       const el = document.getElementById("scenario-list");
       el.innerHTML = SCENARIOS.map(s => `
@@ -301,53 +626,72 @@
     }
 
     async function runScenario(scenario) {
-      const hardened = document.getElementById("chk-hardened").checked;
+      const profile = document.getElementById("sel-profile").value;
       const stage = document.getElementById("sel-stage").value;
       const statusEl = document.getElementById("launch-status");
-      statusEl.textContent = `Launching ${scenario} (stage=${stage}, hardened=${hardened})...`;
-      const res = await fetch("/api/jobs/run", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ scenario, hardened, stage })
-      });
-      let data = {};
+      statusEl.textContent = `Launching ${scenario} (profile=${profile}, stage=${stage})...`;
       try {
-        data = await res.json();
-      } catch (err) {
-        statusEl.textContent = `Error: HTTP ${res.status} (non-JSON response)`;
-        return;
+        const res = await apiFetch("/api/jobs/run", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ scenario, stage, profile }),
+        });
+        if (res.status === 401) {
+          handleUnauthorized("Launching a job");
+          statusEl.textContent = 'HTTP 401: Sign in with "make operator-token" to launch jobs.';
+          return;
+        }
+        let data = {};
+        try { data = await res.json(); } catch (_) {
+          statusEl.textContent = `Error: HTTP ${res.status} (non-JSON response)`;
+          return;
+        }
+        statusEl.textContent = res.ok
+          ? `Started ${data.job_name} (run_id=${data.run_id || 'n/a'}, role=${data.role || 'n/a'}, profile=${data.profile || profile}, stage=${data.stage || stage})`
+          : `Error: ${data.detail || ('HTTP ' + res.status)}`;
+        setTimeout(refreshAll, 900);
+      } catch (e) {
+        statusEl.textContent = `Error: ${e.message || e}`;
       }
-      statusEl.textContent = res.ok
-        ? `Started Job ${data.job_name} (stage=${data.stage}, hardened=${data.hardened})`
-        : `Error: ${data.detail || ('HTTP ' + res.status)}`;
-      setTimeout(refreshAll, 900);
     }
 
     async function setProxyMode(mode) {
-      await fetch("/api/proxy/config", {
+      const res = await apiFetch("/api/proxy/config", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode })
+        body: JSON.stringify({ mode }),
       });
+      if (res.status === 401) {
+        handleUnauthorized("Changing proxy mode");
+        return;
+      }
       await refreshAll();
     }
 
     async function toggleQuarantine() {
-      await fetch("/api/quarantine", {
+      const res = await apiFetch("/api/quarantine", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled: !autoQuarantine })
+        body: JSON.stringify({ enabled: !autoQuarantine }),
       });
+      if (res.status === 401) {
+        handleUnauthorized("Toggling auto-quarantine");
+        return;
+      }
       await refreshAll();
     }
 
     async function clearAll() {
-      await Promise.all([
-        fetch("/api/alerts/clear", { method: "POST" }),
-        fetch("/api/proxy/logs/clear", { method: "POST" }),
-        fetch("/api/attacker/loot/clear", { method: "POST" }),
-        fetch("/api/quarantine/clear", { method: "POST" }),
+      const results = await Promise.all([
+        apiFetch("/api/alerts/clear", { method: "POST" }),
+        apiFetch("/api/proxy/logs/clear", { method: "POST" }),
+        apiFetch("/api/attacker/loot/clear", { method: "POST" }),
+        apiFetch("/api/quarantine/clear", { method: "POST" }),
       ]);
+      if (results.some(r => r.status === 401)) {
+        handleUnauthorized("Clearing telemetry");
+        return;
+      }
       await refreshAll();
     }
 
@@ -355,121 +699,188 @@
       const box = document.getElementById(`job-log-${jobName}`);
       if (!box) return;
       box.textContent = "Loading logs...";
-      const res = await fetch(`/api/jobs/${encodeURIComponent(jobName)}/logs`);
-      const data = await res.json();
-      box.textContent = data.logs || "(empty)";
+      try {
+        const res = await apiFetch(`/api/jobs/${encodeURIComponent(jobName)}/logs`);
+        if (res.status === 401) {
+          handleUnauthorized("Reading job logs");
+          box.textContent = 'HTTP 401: Sign in with "make operator-token" to view pod logs.';
+          return;
+        }
+        const data = await res.json();
+        box.textContent = data.logs || "(empty)";
+      } catch (e) {
+        box.textContent = `Error loading logs: ${e.message || e}`;
+      }
+    }
+
+    async function safeJson(res) {
+      if (!res) return null;
+      if (res.status === 401) return { __unauthorized: true };
+      if (!res.ok) return null;
+      try { return await res.json(); } catch (_) { return null; }
     }
 
     async function refreshAll() {
       const ciOnly = document.getElementById("chk-ci-only").checked;
-      const [cfgRes, qRes, alertsRes, jobsRes, proxyLogsRes, lootRes] = await Promise.all([
-        fetch("/api/proxy/config"),
-        fetch("/api/quarantine"),
-        fetch(`/api/alerts?ci_only=${ciOnly}&limit=100`),
-        fetch("/api/jobs"),
-        fetch("/api/proxy/logs?limit=40"),
-        fetch("/api/attacker/loot"),
-      ]);
+      let responses;
+      try {
+        responses = await Promise.all([
+          apiFetch("/api/proxy/config"),
+          apiFetch("/api/quarantine"),
+          apiFetch(`/api/alerts?ci_only=${ciOnly}&limit=100`),
+          apiFetch("/api/jobs"),
+          apiFetch("/api/proxy/logs?limit=40"),
+          apiFetch("/api/attacker/loot"),
+          apiFetch("/api/sensors/health"),
+        ]);
+      } catch (e) {
+        return;
+      }
 
-      const cfg = await cfgRes.json();
-      proxyMode = cfg.mode || "detect";
-      document.getElementById("btn-mode-detect").className = proxyMode === "detect" ? "active-green" : "";
-      document.getElementById("btn-mode-block").className = proxyMode === "block" ? "active-red" : "";
+      const [cfg, q, alerts, jobs, plogs, loot, health] = await Promise.all(responses.map(safeJson));
 
-      const q = await qRes.json();
-      autoQuarantine = !!q.enabled;
-      const qBtn = document.getElementById("btn-quarantine");
-      qBtn.textContent = autoQuarantine ? "ON (Kill Critical Pods)" : "OFF";
-      qBtn.className = autoQuarantine ? "active-red" : "";
+      if (health && !health.__unauthorized) {
+        renderSensorHealth(health);
+      }
 
-      const qLogs = q.events || [];
-      document.getElementById("quarantine-logs").innerHTML = qLogs.length
-        ? qLogs.map(ev => `
-          <div class="list-item">
-            <div class="alert-top">
-              <span class="badge b-critical">${esc(ev.outcome)}</span>
-              <span class="meta">${esc(ev.containment_ms)} ms</span>
-            </div>
-            <div class="meta">pod=${esc(ev.pod_name)} rule="${esc(ev.trigger_rule)}"</div>
-            ${ev.forensics ? `
-              <details>
-                <summary>Forensic snapshot (pre-kill)</summary>
-                <pre>${esc(`ip=${ev.forensics.pod_ip || 'n/a'} phase=${ev.forensics.phase || 'n/a'} image=${ev.forensics.image || 'n/a'}\n---\n${ev.forensics.logs || '(empty)'}`)}</pre>
-              </details>
-            ` : ''}
-          </div>
-        `).join("")
-        : `<div class="meta">No pods quarantined.</div>`;
+      if (cfg && !cfg.__unauthorized) {
+        proxyMode = cfg.mode || "detect";
+        document.getElementById("btn-mode-detect").className = proxyMode === "detect" ? "active-green" : "";
+        document.getElementById("btn-mode-block").className = proxyMode === "block" ? "active-red" : "";
+      }
 
-      const alerts = await alertsRes.json();
-      document.getElementById("alerts-count").textContent = `${alerts.count} shown (${alerts.total} matching)`;
-      document.getElementById("alerts-list").innerHTML = (alerts.items || []).length
-        ? alerts.items.map(a => `
-          <div class="alert-item">
-            <div class="alert-top">
-              <div>
-                <span class="badge ${sourceBadgeClass(a.source)}">${esc(a.source)}</span>
-                <span class="badge ${['critical', 'emergency', 'alert'].includes(String(a.priority || '').toLowerCase()) ? 'b-critical' : 'b-warning'}">${esc(a.priority)}</span>
-                ${(a.occurrences && a.occurrences > 1) ? `<span class="badge b-egress">x${esc(a.occurrences)}</span>` : ''}
-                <strong>${esc(a.rule)}</strong>
+      if (q && !q.__unauthorized) {
+        autoQuarantine = !!q.enabled;
+        const qBtn = document.getElementById("btn-quarantine");
+        qBtn.textContent = autoQuarantine ? "ON (Kill Critical Pods)" : "OFF";
+        qBtn.className = autoQuarantine ? "active-red" : "";
+
+        const qLogs = q.events || [];
+        document.getElementById("quarantine-logs").innerHTML = qLogs.length
+          ? qLogs.map(ev => {
+            const state = ev.state || ev.outcome || "unknown";
+            const delMs = (ev.delete_accepted_ms !== null && ev.delete_accepted_ms !== undefined)
+              ? `${esc(ev.delete_accepted_ms)} ms`
+              : "n/a";
+            const exitConfirmed = (ev.runtime_exit_ms !== null && ev.runtime_exit_ms !== undefined);
+            const exitMs = exitConfirmed ? `${esc(ev.runtime_exit_ms)} ms` : "unknown";
+            const noteText = ev.clock_skew_note || (!exitConfirmed ? "API accept does not confirm container exit." : "");
+            return `
+              <div class="list-item">
+                <div class="alert-top">
+                  <div class="badge-row">
+                    <span class="badge ${quarantineStateClass(state)}">${esc(state)}</span>
+                    ${ev.outcome && ev.outcome !== state ? `<span class="badge b-muted">${esc(ev.outcome)}</span>` : ""}
+                  </div>
+                  ${ev.attempts ? `<span class="meta">attempts=${esc(ev.attempts)}</span>` : ""}
+                </div>
+                <div class="timing-grid">
+                  <div>
+                    <span class="timing-label">delete_accepted_ms</span>
+                    <span class="timing-val">${delMs}</span>
+                  </div>
+                  <div>
+                    <span class="timing-label">runtime_exit_ms</span>
+                    <span class="timing-val ${exitConfirmed ? "" : "timing-unknown"}">${exitMs}</span>
+                  </div>
+                </div>
+                <div class="meta">pod=${esc(ev.pod_name)} &middot; uid=${esc(shortUid(ev.pod_uid))} &middot; run=${esc(ev.run_id || "n/a")}</div>
+                <div class="meta">rule="${esc(ev.trigger_rule)}"</div>
+                ${noteText ? `<div class="meta meta-line" style="color:#fcd34d;">note: ${esc(noteText)}</div>` : ""}
+                ${ev.forensics ? `
+                  <details>
+                    <summary>Forensic snapshot (pre-kill, redacted)</summary>
+                    <pre>${esc(`ip=${ev.forensics.pod_ip || 'n/a'} phase=${ev.forensics.phase || 'n/a'} image=${ev.forensics.image || 'n/a'}\n---\n${ev.forensics.logs || '(empty)'}`)}</pre>
+                  </details>
+                ` : ""}
               </div>
-              <span class="meta">${esc(a.k8s_pod || a.k8s_ns || '')} &middot; ${esc((a.last_seen || a.timestamp || '').slice(11, 19))}</span>
-            </div>
-            <div class="alert-output">${esc(a.output)}</div>
-            <details>
-              <summary>Inspect raw JSON event</summary>
-              <pre>${esc(JSON.stringify(a.raw, null, 2))}</pre>
-            </details>
-          </div>
-        `).join("")
-        : `<div class="meta">No alerts matching filter.</div>`;
+            `;
+          }).join("")
+          : `<div class="meta">No pods quarantined.</div>`;
+      }
 
-      const jobs = await jobsRes.json();
-      document.getElementById("jobs-list").innerHTML = (jobs.items || []).length
-        ? jobs.items.slice(0, 12).map(j => `
-          <div class="list-item">
-            <div class="alert-top">
-              <strong>${esc(j.job_name)}</strong>
-              <span class="badge ${j.state === 'Succeeded' ? 'b-ok' : (j.state === 'Quarantined' || j.state === 'Failed' ? 'b-critical' : 'b-warning')}">${esc(j.state)}</span>
+      if (alerts && !alerts.__unauthorized) {
+        document.getElementById("alerts-count").textContent = `${alerts.count} shown (${alerts.total} matching)`;
+        document.getElementById("alerts-list").innerHTML = (alerts.items || []).length
+          ? alerts.items.map(a => `
+            <div class="alert-item">
+              <div class="alert-top">
+                <div class="badge-row">
+                  <span class="badge ${sourceBadgeClass(a.source)}">${esc(a.source)}</span>
+                  <span class="badge ${['critical', 'emergency', 'alert'].includes(String(a.priority || '').toLowerCase()) ? 'b-critical' : 'b-warning'}">${esc(a.priority)}</span>
+                  ${a.attribution_status ? `<span class="badge ${attributionBadgeClass(a.attribution_status)}">${esc(a.attribution_status)}</span>` : ""}
+                  ${(a.occurrences && a.occurrences > 1) ? `<span class="badge b-egress">x${esc(a.occurrences)}</span>` : ""}
+                  <strong>${esc(a.rule)}</strong>
+                </div>
+                <span class="meta">${esc(a.k8s_pod || a.k8s_ns || "")} &middot; ${esc((a.last_seen || a.timestamp || "").slice(11, 19))}</span>
+              </div>
+              <div class="meta" style="margin-bottom:4px;">run=${esc(a.run_id || "n/a")} &middot; role=${esc(a.role || "n/a")} &middot; profile=${esc(a.profile || "n/a")} &middot; stage=${esc(a.stage || "n/a")} &middot; uid=${esc(shortUid(a.pod_uid))}</div>
+              <div class="alert-output">${esc(a.output)}</div>
+              <details>
+                <summary>Inspect raw JSON event</summary>
+                <pre>${esc(JSON.stringify(a.raw, null, 2))}</pre>
+              </details>
             </div>
-            <div class="meta">pod=${esc(j.pod_name || 'gone')} (${esc(j.pod_phase)}) &middot; stage=${esc(j.stage || 'pr')} &middot; hardened=${esc(j.hardened)}</div>
-            <details ontoggle="if(this.open) showJobLogs('${esc(j.job_name)}')">
-              <summary>Pod stdout</summary>
-              <pre id="job-log-${esc(j.job_name)}">Expand to load...</pre>
-            </details>
-          </div>
-        `).join("")
-        : `<div class="meta">No CI jobs run yet.</div>`;
+          `).join("")
+          : `<div class="meta">No alerts matching filter.</div>`;
+      }
 
-      const plogs = await proxyLogsRes.json();
-      document.getElementById("proxy-count").textContent = `${plogs.count || 0} reqs`;
-      document.getElementById("proxy-logs").innerHTML = (plogs.items || []).length
-        ? plogs.items.map(p => `
-          <div class="list-item">
-            <div class="alert-top">
-              <span class="badge ${p.action === 'allowed' ? 'b-ok' : (p.action === 'blocked' ? 'b-critical' : 'b-warning')}">${esc(p.action)}</span>
-              <span class="meta">${esc(p.method)} ${esc(p.host)}</span>
+      if (jobs && !jobs.__unauthorized) {
+        document.getElementById("jobs-list").innerHTML = (jobs.items || []).length
+          ? jobs.items.slice(0, 12).map(j => `
+            <div class="list-item">
+              <div class="alert-top">
+                <strong>${esc(j.job_name)}</strong>
+                <span class="badge ${j.state === 'Succeeded' ? 'b-ok' : (j.state === 'Quarantined' || j.state === 'Failed' ? 'b-critical' : 'b-warning')}">${esc(j.state)}</span>
+              </div>
+              <div class="meta">run=${esc(j.run_id || "n/a")} &middot; role=${esc(j.role || "n/a")} &middot; profile=${esc(j.profile || (j.hardened ? "hardened" : "legacy"))} &middot; stage=${esc(j.stage || "pr")}</div>
+              <div class="meta">pod=${esc(j.pod_name || "gone")} (${esc(j.pod_phase)}) &middot; uid=${esc(shortUid(j.pod_uid))}</div>
+              <details ontoggle="if(this.open) showJobLogs('${esc(j.job_name)}')">
+                <summary>Pod stdout</summary>
+                <pre id="job-log-${esc(j.job_name)}">Expand to load...</pre>
+              </details>
             </div>
-            <div class="meta">${esc(p.url)} ${p.reasons?.length ? '| ' + esc(p.reasons.join(', ')) : ''}</div>
-          </div>
-        `).join("")
-        : `<div class="meta">No HTTP proxy requests yet.</div>`;
+          `).join("")
+          : `<div class="meta">No CI jobs run yet.</div>`;
+      }
 
-      const loot = await lootRes.json();
-      document.getElementById("loot-count").textContent = `${loot.count || 0} loot`;
-      document.getElementById("attacker-loot").innerHTML = (loot.items || []).length
-        ? loot.items.map(l => `
-          <div class="list-item">
-            <div class="alert-top">
-              <span class="badge b-critical">${esc(l.kind)}</span>
-              <span class="meta">port ${esc(l.port)} from ${esc(l.source)}</span>
+      if (plogs && !plogs.__unauthorized) {
+        document.getElementById("proxy-count").textContent = `${plogs.count || 0} reqs`;
+        document.getElementById("proxy-logs").innerHTML = (plogs.items || []).length
+          ? plogs.items.map(p => `
+            <div class="list-item">
+              <div class="alert-top">
+                <span class="badge ${p.action === 'allowed' ? 'b-ok' : (p.action === 'blocked' ? 'b-critical' : 'b-warning')}">${esc(p.action)}</span>
+                <span class="meta">${esc(p.method)} ${esc(p.host)}</span>
+              </div>
+              <div class="meta">${esc(p.url)} ${p.reasons?.length ? '| ' + esc(p.reasons.join(', ')) : ''}</div>
+              ${p.run_id ? `<div class="meta">run=${esc(p.run_id)}</div>` : ""}
             </div>
-            <pre>${esc(l.payload)}</pre>
-          </div>
-        `).join("")
-        : `<div class="meta">No loot captured.</div>`;
+          `).join("")
+          : `<div class="meta">No HTTP proxy requests yet.</div>`;
+      }
+
+      if (loot && !loot.__unauthorized) {
+        document.getElementById("loot-count").textContent = `${loot.count || 0} loot`;
+        document.getElementById("attacker-loot").innerHTML = (loot.items || []).length
+          ? loot.items.map(l => `
+            <div class="list-item">
+              <div class="alert-top">
+                <span class="badge b-critical">${esc(l.kind)}</span>
+                <span class="meta">port ${esc(l.port)} from ${esc(l.source)}</span>
+              </div>
+              <pre>${esc(l.payload)}</pre>
+            </div>
+          `).join("")
+          : `<div class="meta">No loot captured.</div>`;
+      }
     }
 
+    document.getElementById("auth-token-input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") signIn();
+    });
+
+    checkAuthStatus();
     loadScenarios();
     refreshAll();
     setInterval(refreshAll, 3000);

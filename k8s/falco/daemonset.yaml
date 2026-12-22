@@ -82,6 +82,8 @@ spec:
             privileged: true
           args:
             - /usr/bin/falco
+            - -o
+            - http_output.url=http://falco:$(SENSOR_FALCO_TOKEN)@ids-console.ci-ids.svc.cluster.local:8000/api/alerts/falco
           env:
             - name: HOST_ROOT
               value: /host
@@ -89,10 +91,21 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            - name: SENSOR_FALCO_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ci-ids-auth
+                  key: sensor-falco-token
           ports:
             - containerPort: 8765
               name: web
               protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8765
+            initialDelaySeconds: 3
+            periodSeconds: 5
           resources:
             requests:
               cpu: 100m
@@ -145,3 +158,21 @@ spec:
         - name: falco-ci-rules
           configMap:
             name: falco-ci-rules
+---
+# ClusterIP service exposing Falco's /healthz endpoint for ids-console sensor probing.
+apiVersion: v1
+kind: Service
+metadata:
+  name: falco-health
+  namespace: ci-ids
+  labels:
+    app.kubernetes.io/name: falco
+    app.kubernetes.io/part-of: ci-ids-lab
+spec:
+  selector:
+    app.kubernetes.io/name: falco
+  ports:
+    - name: health
+      port: 8765
+      targetPort: 8765
+      protocol: TCP

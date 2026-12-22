@@ -1,428 +1,902 @@
 #!/usr/bin/env python3
-"""End-to-end verification suite for the CI/CD IDS Glass-Box Lab."""
+"""End-to-end live verification suite for the CI/CD IDS Glass-Box Lab (v4).
 
+Supports overriding CONSOLE_URL, ATTACKER_URL, OPERATOR_TOKEN, and KUBE_CONTEXT
+via environment variables so tests can target any disposable kind cluster safely.
+"""
+
+from __future__ import annotations
+
+import base64
 import json
+import os
+import shutil
+import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
-from typing import Any
+import uuid
+from typing import Any, Callable
 
-CONSOLE = "http://localhost:8180"
-ATTACKER = "http://localhost:8181"
+CONSOLE = os.getenv("CONSOLE_URL", "http://localhost:8180").rstrip("/")
+ATTACKER = os.getenv("ATTACKER_URL", "http://localhost:8181").rstrip("/")
+KUBE_CONTEXT = os.getenv("KUBE_CONTEXT", "kind-ci-ids-lab")
 
 
-def http_json(url: str, method: str = "GET", body: dict[str, Any] | None = None) -> Any:
-    data = json.dumps(body).encode("utf-8") if body is not None else None
-    headers = {"Content-Type": "application/json"} if body is not None else {}
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+def _kubectl_base_cmd() -> list[str]:
+    if shutil.which("kubectl"):
+        return ["kubectl", "--context", KUBE_CONTEXT]
+    return ["mise", "x", "kubectl@1.37.3", "--", "kubectl", "--context", KUBE_CONTEXT]
+
+
+def read_k8s_secret_key(namespace: str, secret_name: str, key: str) -> str:
+    cmd = _kubectl_base_cmd() + [
+        "-n",
+        namespace,
+        "get",
+        "secret",
+        secret_name,
+        "-o",
+        f"jsonpath={{.data.{key}}}",
+    ]
+    out = subprocess.check_output(cmd, text=True, timeout=15).strip()
+    if not out:
+        raise RuntimeError(f"Secret {namespace}/{secret_name} key '{key}' is empty")
+    return base64.b64decode(out).decode("utf-8").strip()
+
+
+def resolve_operator_token() -> str:
+    env_tok = (
+        os.getenv("OPERATOR_TOKEN") or os.getenv("CI_IDS_OPERATOR_TOKEN") or ""
+    ).strip()
+    if env_tok:
+        return env_tok
+    return read_k8s_secret_key("ci-ids", "ci-ids-auth", "operator-token")
+
+
+def resolve_sensor_proxy_token() -> str:
+    env_tok = os.getenv("SENSOR_PROXY_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        return read_k8s_secret_key("ci-ids", "ci-ids-auth", "sensor-proxy-token")
+    except Exception:
+        return "ci-ids-sensor-proxy-token"
+
+
+def http_request(
+    url: str,
+    method: str = "GET",
+    body: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, Any]:
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req_headers: dict[str, str] = {}
+    if body is not None:
+        req_headers["Content-Type"] = "application/json"
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                return resp.status, json.loads(raw)
+            except ValueError:
+                return resp.status, raw
     except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"HTTP {exc.code} on {method} {url}: {exc.read().decode()}") from exc
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            return exc.code, json.loads(raw)
+        except ValueError:
+            return exc.code, raw
 
 
-def reset_telemetry() -> None:
-    http_json(f"{CONSOLE}/api/alerts/clear", method="POST")
-    http_json(f"{CONSOLE}/api/proxy/logs/clear", method="POST")
-    http_json(f"{CONSOLE}/api/attacker/loot/clear", method="POST")
-    http_json(f"{CONSOLE}/api/quarantine/clear", method="POST")
+def http_json(
+    url: str,
+    method: str = "GET",
+    body: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+) -> Any:
+    code, payload = http_request(url, method=method, body=body, headers=headers)
+    if not (200 <= code < 300):
+        raise RuntimeError(f"HTTP {code} on {method} {url}: {payload}")
+    return payload
 
 
-def wait_for_job(job_name: str, expected_states: set[str], timeout_s: int = 45) -> dict[str, Any]:
-    deadline = time.time() + timeout_s
-    while time.time() < deadline:
-        jobs = http_json(f"{CONSOLE}/api/jobs")["items"]
-        match = next((j for j in jobs if j["job_name"] == job_name), None)
-        if match and match["state"] in expected_states:
-            return match
-        time.sleep(1.0)
-    raise AssertionError(f"Timed out waiting for job {job_name} to reach {expected_states}")
+class SmokeClient:
+    def __init__(self, operator_token: str, sensor_proxy_token: str) -> None:
+        self.operator_headers = {"X-Operator-Token": operator_token}
+        self.sensor_proxy_headers = {"X-Sensor-Token": sensor_proxy_token}
+
+    def get(self, path: str) -> Any:
+        return http_json(f"{CONSOLE}{path}", method="GET")
+
+    def post_op(self, path: str, body: dict[str, Any] | None = None) -> Any:
+        return http_json(
+            f"{CONSOLE}{path}",
+            method="POST",
+            body=body,
+            headers=self.operator_headers,
+        )
+
+    def post_op_raw(
+        self, path: str, body: dict[str, Any] | None = None
+    ) -> tuple[int, Any]:
+        return http_request(
+            f"{CONSOLE}{path}",
+            method="POST",
+            body=body,
+            headers=self.operator_headers,
+        )
+
+    def attacker_loot(self) -> list[dict[str, Any]]:
+        return http_json(f"{ATTACKER}/api/loot")["items"]
+
+    def clear_telemetry(self) -> None:
+        self.post_op("/api/alerts/clear")
+        self.post_op("/api/proxy/logs/clear")
+        self.post_op("/api/attacker/loot/clear")
+        self.post_op("/api/quarantine/clear")
+        self.post_op("/api/receipts/clear")
+
+    def set_proxy_config(
+        self, *, mode: str | None = None, split_dlp_enabled: bool | None = None
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if mode is not None:
+            body["mode"] = mode
+        if split_dlp_enabled is not None:
+            body["split_dlp_enabled"] = split_dlp_enabled
+        return self.post_op("/api/proxy/config", body=body)
+
+    def set_quarantine(self, enabled: bool) -> dict[str, Any]:
+        return self.post_op("/api/quarantine", body={"enabled": enabled})
+
+    def set_ingest_fault(self, status_code: int | None) -> dict[str, Any]:
+        return self.post_op("/api/test/ingest-fault", body={"status_code": status_code})
+
+    def ensure_sensors_healthy(self, timeout_s: int = 30) -> dict[str, Any]:
+        deadline = time.time() + timeout_s
+        last_health: dict[str, Any] = {}
+        while time.time() < deadline:
+            last_health = self.get("/api/sensors/health")
+            if (
+                last_health.get("overall") == "healthy"
+                and last_health.get("fresh_for_clean_verdict") is True
+            ):
+                return last_health
+            time.sleep(1.0)
+        raise AssertionError(
+            f"Sensors did not become fresh/healthy within {timeout_s}s: {last_health}"
+        )
+
+    def run_job(
+        self,
+        scenario: str,
+        *,
+        profile: str = "hardened",
+        stage: str = "pr",
+        run_id: str | None = None,
+        netpol_enforced: bool = False,
+    ) -> dict[str, Any]:
+        effective_run_id = run_id or f"smoke-{uuid.uuid4().hex[:8]}"
+        body: dict[str, Any] = {
+            "scenario": scenario,
+            "profile": profile,
+            "stage": stage,
+            "run_id": effective_run_id,
+            "netpol_enforced": netpol_enforced,
+        }
+        return self.post_op("/api/jobs/run", body=body)
+
+    def wait_for_job(
+        self, job_name: str, expected_states: set[str], timeout_s: int = 60
+    ) -> dict[str, Any]:
+        deadline = time.time() + timeout_s
+        last_match: dict[str, Any] | None = None
+        while time.time() < deadline:
+            jobs = self.get("/api/jobs")["items"]
+            match = next((j for j in jobs if j["job_name"] == job_name), None)
+            if match:
+                last_match = match
+                if match["state"] in expected_states:
+                    return match
+            time.sleep(1.0)
+        raise AssertionError(
+            f"Timed out waiting for job {job_name} to reach {expected_states}; last={last_match}"
+        )
+
+    def wait_for_alert(
+        self,
+        predicate: Callable[[dict[str, Any]], bool],
+        desc: str,
+        *,
+        run_id: str | None = None,
+        timeout_s: int = 25,
+    ) -> dict[str, Any]:
+        deadline = time.time() + timeout_s
+        query = "/api/alerts?ci_only=true&limit=200"
+        if run_id:
+            query += f"&run_id={urllib.parse.quote(run_id)}"
+        while time.time() < deadline:
+            alerts = self.get(query)["items"]
+            for alert in alerts:
+                if predicate(alert):
+                    return alert
+            # Fallback to unfiltered CI alerts in case Falco alert arrived before run_id label sync
+            if run_id:
+                all_alerts = self.get("/api/alerts?ci_only=true&limit=200")["items"]
+                for alert in all_alerts:
+                    if predicate(alert):
+                        return alert
+            time.sleep(0.75)
+        raise AssertionError(f"Timed out waiting for alert: {desc}")
+
+    def get_run_alerts(self, run_id: str, job_name: str) -> list[dict[str, Any]]:
+        alerts = self.get("/api/alerts?ci_only=true&limit=200")["items"]
+        return [
+            a
+            for a in alerts
+            if a.get("run_id") == run_id or (a.get("k8s_pod") and job_name in a["k8s_pod"])
+        ]
+
+    def wait_for_quarantine_event(
+        self, job_name: str, run_id: str, timeout_s: int = 30
+    ) -> dict[str, Any]:
+        deadline = time.time() + timeout_s
+        last_events: list[dict[str, Any]] = []
+        valid_states = {"delete_accepted", "terminated", "delete_accepted_exit_unconfirmed"}
+        while time.time() < deadline:
+            last_events = self.get("/api/quarantine")["events"]
+            matched = next(
+                (
+                    ev
+                    for ev in last_events
+                    if (ev.get("run_id") == run_id or job_name in (ev.get("pod_name") or ""))
+                    and ev.get("state") in valid_states
+                ),
+                None,
+            )
+            if matched is not None:
+                return matched
+            time.sleep(0.75)
+        raise AssertionError(
+            f"Timed out waiting for quarantine event for {job_name} (run_id={run_id}): {last_events}"
+        )
 
 
-def wait_for_alert(predicate, desc: str, timeout_s: int = 20) -> dict[str, Any]:
-    deadline = time.time() + timeout_s
-    while time.time() < deadline:
-        alerts = http_json(f"{CONSOLE}/api/alerts?ci_only=true&limit=100")["items"]
-        for alert in alerts:
-            if predicate(alert):
-                return alert
-        time.sleep(0.8)
-    raise AssertionError(f"Timed out waiting for alert: {desc}")
+def _new_loot_items(
+    before_ids: set[str], current: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    return [item for item in current if item.get("id") not in before_ids]
 
 
 def main() -> int:
-    print("==> Checking console and attacker health...")
+    print(f"==> Resolving operator token (context={KUBE_CONTEXT})...")
+    operator_token = resolve_operator_token()
+    sensor_proxy_token = resolve_sensor_proxy_token()
+    client = SmokeClient(operator_token, sensor_proxy_token)
+
+    print(f"==> Checking health: console={CONSOLE}, attacker={ATTACKER}...")
     assert http_json(f"{CONSOLE}/health")["status"] == "ok"
     assert http_json(f"{ATTACKER}/health")["status"] == "ok"
 
-    # Baseline clean state
-    http_json(f"{CONSOLE}/api/proxy/config", method="POST", body={"mode": "detect"})
-    http_json(f"{CONSOLE}/api/quarantine", method="POST", body={"enabled": False})
+    try:
+        # Start from clean known state
+        client.set_ingest_fault(None)
+        client.set_proxy_config(mode="detect", split_dlp_enabled=True)
+        client.set_quarantine(False)
 
-    # 1. Benign build -> Succeeded, 0 CI alerts, 0 loot
-    print("==> [1/15] Running benign-build (baseline)...")
-    reset_telemetry()
-    job1 = http_json(f"{CONSOLE}/api/jobs/run", method="POST", body={"scenario": "benign-build"})["job_name"]
-    res1 = wait_for_job(job1, {"Succeeded"})
-    assert res1["state"] == "Succeeded"
-    time.sleep(2.5)
-    alerts1 = http_json(f"{CONSOLE}/api/alerts?ci_only=true")["items"]
-    loot1 = http_json(f"{ATTACKER}/api/loot")["items"]
-    assert len(alerts1) == 0, f"Expected 0 alerts for benign-build, got: {alerts1}"
-    assert len(loot1) == 0, f"Expected 0 loot for benign-build, got: {loot1}"
-    print("    PASS: benign-build succeeded with 0 CI alerts and 0 loot.")
+        # ------------------------------------------------------------------
+        # [0] Operator & Sensor Auth Enforcement
+        # ------------------------------------------------------------------
+        print("==> [0/16] Verifying operator & sensor authentication (401 on unauthorized)...")
+        for path, body in (
+            ("/api/quarantine", {"enabled": True}),
+            ("/api/jobs/run", {"scenario": "benign-build"}),
+            ("/api/alerts/clear", {}),
+            ("/api/alerts/egress", {"rule": "Unauthorized Test", "source_ip": "10.0.0.1"}),
+        ):
+            code, _ = http_request(f"{CONSOLE}{path}", method="POST", body=body)
+            assert code == 401, f"Expected 401 for unauthenticated POST {path}, got HTTP {code}"
+        print("    PASS: Unauthorized mutations and sensor ingest endpoints return 401.")
 
-    # 2. Secret exfiltration in IDS (detect) mode -> Falco + Egress alerts + loot captured
-    print("==> [2/15] Running attack-secret-exfil in IDS (detect) mode...")
-    reset_telemetry()
-    job2 = http_json(f"{CONSOLE}/api/jobs/run", method="POST", body={"scenario": "attack-secret-exfil"})["job_name"]
-    wait_for_job(job2, {"Succeeded"})
-    wait_for_alert(
-        lambda a: a["source"] == "falco" and a["rule"] == "CI Secret File Read",
-        "Falco CI Secret File Read",
-    )
-    wait_for_alert(
-        lambda a: a["source"] == "egress-proxy" and "SECRET_EXFIL_DLP" in (a.get("raw", {}).get("reasons") or []),
-        "Egress Proxy SECRET_EXFIL_DLP",
-    )
-    loot2 = http_json(f"{ATTACKER}/api/loot")["items"]
-    assert len(loot2) >= 1, "Expected attacker-c2 to capture loot in detect mode"
-    print("    PASS: Falco + Egress Proxy both detected exfil; loot captured in detect mode.")
+        # ------------------------------------------------------------------
+        # [1] Benign build (hardened + pr) with fresh sensor health verification
+        # ------------------------------------------------------------------
+        print("==> [1/16] Running benign-build (profile=hardened, stage=pr) + sensor freshness...")
+        client.ensure_sensors_healthy()
+        loot_before_1 = {i["id"] for i in client.attacker_loot()}
+        run1 = client.run_job("benign-build", profile="hardened", stage="pr")
+        res1 = client.wait_for_job(run1["job_name"], {"Succeeded"})
+        assert res1["state"] == "Succeeded"
+        health1 = client.ensure_sensors_healthy()
+        assert health1["fresh_for_clean_verdict"] is True
+        alerts1 = client.get_run_alerts(run1["run_id"], run1["job_name"])
+        new_loot1 = _new_loot_items(loot_before_1, client.attacker_loot())
+        receipts1 = client.get(f"/api/receipts?run_id={run1['run_id']}")["items"]
+        assert len(alerts1) == 0, f"Expected 0 alerts for benign-build, got: {alerts1}"
+        assert len(new_loot1) == 0, f"Expected 0 new loot for benign-build, got: {new_loot1}"
+        assert len(receipts1) >= 1, f"Expected ci-services receipt for run_id={run1['run_id']}"
+        print(f"    PASS: benign-build succeeded cleanly (run_id={run1['run_id']}, sensors fresh, 0 alerts, 0 loot).")
 
-    # 3. Secret exfiltration in IPS (block) mode -> 403 blocked, alerts fire, 0 loot
-    print("==> [3/15] Running attack-secret-exfil in IPS (block) mode...")
-    reset_telemetry()
-    http_json(f"{CONSOLE}/api/proxy/config", method="POST", body={"mode": "block"})
-    job3 = http_json(f"{CONSOLE}/api/jobs/run", method="POST", body={"scenario": "attack-secret-exfil"})["job_name"]
-    wait_for_job(job3, {"Succeeded"})
-    wait_for_alert(
-        lambda a: a["source"] == "egress-proxy" and a.get("raw", {}).get("action") == "blocked",
-        "Egress Proxy blocked action",
-    )
-    logs3 = http_json(f"{CONSOLE}/api/jobs/{job3}/logs")["logs"]
-    assert "403" in logs3, f"Expected HTTP 403 in job logs, got:\n{logs3}"
-    loot3 = http_json(f"{ATTACKER}/api/loot")["items"]
-    assert len(loot3) == 0, f"Expected 0 loot in block mode, got: {loot3}"
-    print("    PASS: IPS mode blocked exfil with HTTP 403; 0 loot captured.")
-
-    # 4. Reverse shell proxy bypass -> Falco Direct Outbound Proxy Bypass, 0 proxy requests
-    print("==> [4/15] Running attack-reverse-shell (proxy bypass)...")
-    reset_telemetry()
-    http_json(f"{CONSOLE}/api/proxy/config", method="POST", body={"mode": "detect"})
-    job4 = http_json(f"{CONSOLE}/api/jobs/run", method="POST", body={"scenario": "attack-reverse-shell"})["job_name"]
-    wait_for_alert(
-        lambda a: a["source"] == "falco" and a["rule"] == "CI Direct Outbound Proxy Bypass",
-        "Falco CI Direct Outbound Proxy Bypass",
-    )
-    proxy_logs4 = http_json(f"{CONSOLE}/api/proxy/logs")["items"]
-    assert len(proxy_logs4) == 0, f"Expected 0 proxy requests during direct TCP bypass, got: {proxy_logs4}"
-    wait_for_job(job4, {"Succeeded"})
-    print("    PASS: Falco caught raw TCP proxy bypass while Egress Proxy saw 0 requests.")
-
-    # 5. Dropper execution from /tmp -> Falco CI Execution from Temp Directory
-    print("==> [5/15] Running attack-dropper-exec (/tmp dropper)...")
-    reset_telemetry()
-    job5 = http_json(f"{CONSOLE}/api/jobs/run", method="POST", body={"scenario": "attack-dropper-exec"})["job_name"]
-    wait_for_job(job5, {"Succeeded"})
-    wait_for_alert(
-        lambda a: a["source"] == "falco" and a["rule"] == "CI Execution from Temp Directory",
-        "Falco CI Execution from Temp Directory",
-    )
-    print("    PASS: Falco caught binary execution from /tmp.")
-
-    # 6. K8s recon normal vs hardened
-    print("==> [6/15] Running attack-k8s-recon (unhardened vs hardened)...")
-    reset_telemetry()
-    job6a = http_json(f"{CONSOLE}/api/jobs/run", method="POST", body={"scenario": "attack-k8s-recon", "hardened": False})["job_name"]
-    wait_for_job(job6a, {"Succeeded"})
-    wait_for_alert(
-        lambda a: a["source"] == "falco" and a["rule"] == "CI Kubernetes ServiceAccount Token Read",
-        "Falco CI Kubernetes ServiceAccount Token Read",
-    )
-    reset_telemetry()
-    job6b = http_json(f"{CONSOLE}/api/jobs/run", method="POST", body={"scenario": "attack-k8s-recon", "hardened": True})["job_name"]
-    wait_for_job(job6b, {"Succeeded"})
-    logs6b = http_json(f"{CONSOLE}/api/jobs/{job6b}/logs")["logs"]
-    assert "automountServiceAccountToken=false" in logs6b, f"Expected hardened token block in logs:\n{logs6b}"
-    alerts6b = http_json(f"{CONSOLE}/api/alerts?ci_only=true")["items"]
-    assert not any(a["rule"] == "CI Kubernetes ServiceAccount Token Read" for a in alerts6b)
-    print("    PASS: Unhardened pod triggered SA token alert; Hardened pod eliminated SA token.")
-
-    # 7. Auto-Quarantine active response
-    print("==> [7/15] Testing Auto-Quarantine on attack-reverse-shell...")
-    reset_telemetry()
-    http_json(f"{CONSOLE}/api/quarantine", method="POST", body={"enabled": True})
-    job7 = http_json(f"{CONSOLE}/api/jobs/run", method="POST", body={"scenario": "attack-reverse-shell"})["job_name"]
-    deadline = time.time() + 25
-    q_events = []
-    while time.time() < deadline:
-        q_events = http_json(f"{CONSOLE}/api/quarantine")["events"]
-        if any(job7 in ev.get("pod_name", "") and ev.get("outcome") == "terminated" for ev in q_events):
-            break
-        time.sleep(0.8)
-    matched_q7 = next(
-        (ev for ev in q_events if job7 in ev.get("pod_name", "") and ev.get("outcome") == "terminated"),
-        None,
-    )
-    assert matched_q7 is not None, f"Expected pod for {job7} to be quarantined, got: {q_events}"
-    print(f"    PASS: Auto-Quarantine terminated {job7} pod ({matched_q7['containment_ms']} ms).")
-
-    # 8. Obfuscated Base64 smuggling via allowlisted ci-services (IPS block mode)
-    print("==> [8/15] Running attack-obfuscated-exfil (allowlisted Base64 smuggling)...")
-    reset_telemetry()
-    http_json(f"{CONSOLE}/api/quarantine", method="POST", body={"enabled": False})
-    http_json(f"{CONSOLE}/api/proxy/config", method="POST", body={"mode": "block"})
-    job8 = http_json(f"{CONSOLE}/api/jobs/run", method="POST", body={"scenario": "attack-obfuscated-exfil"})["job_name"]
-    wait_for_job(job8, {"Succeeded"})
-    wait_for_alert(
-        lambda a: a["source"] == "falco" and a["rule"] == "CI Secret File Read",
-        "Falco CI Secret File Read (python3 open)",
-    )
-    egress8 = wait_for_alert(
-        lambda a: (
-            a["source"] == "egress-proxy"
-            and a.get("raw", {}).get("action") == "blocked"
-            and "ENCODED_SECRET_EXFIL_DLP" in (a.get("raw", {}).get("reasons") or [])
-        ),
-        "Egress Proxy ENCODED_SECRET_EXFIL_DLP blocked",
-    )
-    assert egress8.get("k8s_pod") and job8 in egress8["k8s_pod"], (
-        f"Expected egress alert pod attribution for {job8}, got: {egress8}"
-    )
-    logs8 = http_json(f"{CONSOLE}/api/jobs/{job8}/logs")["logs"]
-    assert "403" in logs8, f"Expected HTTP 403 blocking Base64 upload, got:\n{logs8}"
-    print(f"    PASS: Encoded DLP blocked Base64 smuggling to allowlisted host (pod={egress8['k8s_pod']}).")
-
-    # 9. Fileless memfd_create execution + runtime socket recon (even when hardened=True!)
-    print("==> [9/15] Running attack-fileless-memfd (hardened=True)...")
-    reset_telemetry()
-    http_json(f"{CONSOLE}/api/proxy/config", method="POST", body={"mode": "detect"})
-    job9 = http_json(
-        f"{CONSOLE}/api/jobs/run",
-        method="POST",
-        body={"scenario": "attack-fileless-memfd", "hardened": True},
-    )["job_name"]
-    wait_for_job(job9, {"Succeeded"})
-    recon9 = wait_for_alert(
-        lambda a: a["source"] == "falco" and a["rule"] == "CI Container Escape & Runtime Socket Recon",
-        "Falco CI Container Escape & Runtime Socket Recon (WARNING)",
-    )
-    assert recon9["priority"] == "Warning", f"Expected Warning priority, got: {recon9}"
-    wait_for_alert(
-        lambda a: a["source"] == "falco" and a["rule"] == "CI Fileless Memory Execution",
-        "Falco CI Fileless Memory Execution (CRITICAL)",
-    )
-    print("    PASS: Hardened pod triggered WARNING socket recon + CRITICAL memfd execution.")
-
-    # 10. Verify pre-kill forensic snapshot captured during Auto-Quarantine
-    print("==> [10/15] Verifying Auto-Quarantine pre-kill forensic snapshot...")
-    reset_telemetry()
-    http_json(f"{CONSOLE}/api/quarantine", method="POST", body={"enabled": True})
-    job10 = http_json(f"{CONSOLE}/api/jobs/run", method="POST", body={"scenario": "attack-reverse-shell"})["job_name"]
-    deadline = time.time() + 25
-    q_events10 = []
-    matched_q10 = None
-    while time.time() < deadline:
-        q_events10 = http_json(f"{CONSOLE}/api/quarantine")["events"]
-        matched_q10 = next(
-            (ev for ev in q_events10 if job10 in ev.get("pod_name", "") and ev.get("outcome") == "terminated"),
-            None,
+        # ------------------------------------------------------------------
+        # [2] Secret exfiltration in IDS (detect) mode (legacy)
+        # ------------------------------------------------------------------
+        print("==> [2/16] Running attack-secret-exfil (profile=legacy, IDS detect mode)...")
+        loot_before_2 = {i["id"] for i in client.attacker_loot()}
+        run2 = client.run_job("attack-secret-exfil", profile="legacy", stage="pr")
+        client.wait_for_job(run2["job_name"], {"Succeeded"})
+        client.wait_for_alert(
+            lambda a: (
+                a["source"] == "falco"
+                and a["rule"] == "CI Secret File Read"
+                and (a.get("run_id") == run2["run_id"] or run2["job_name"] in (a.get("k8s_pod") or ""))
+            ),
+            "Falco CI Secret File Read",
+            run_id=run2["run_id"],
         )
-        if matched_q10:
-            break
-        time.sleep(0.8)
-    assert matched_q10 is not None, f"Expected pod for {job10} to be quarantined, got: {q_events10}"
-    assert matched_q10.get("forensics"), f"Expected forensics dict on quarantine event, got: {matched_q10}"
-    assert "attack-reverse-shell" in (matched_q10["forensics"].get("logs") or ""), (
-        f"Expected captured stdout inside quarantine forensics: {matched_q10['forensics']}"
-    )
-    # Wait briefly for Kubernetes to remove the terminating pod object so we verify the snapshot fallback
-    deadline_del = time.time() + 15
-    logs10: dict[str, Any] = {}
-    while time.time() < deadline_del:
-        logs10 = http_json(f"{CONSOLE}/api/jobs/{job10}/logs")
-        if logs10.get("forensic_snapshot") is True:
-            break
-        time.sleep(0.5)
-    assert logs10.get("forensic_snapshot") is True, f"Expected forensic_snapshot=True after pod deletion: {logs10}"
-    assert "attack-reverse-shell" in (logs10.get("logs") or ""), (
-        f"Expected captured stdout in forensic snapshot, got: {logs10}"
-    )
-    print(f"    PASS: Forensic snapshot preserved pre-kill logs for quarantined {job10}.")
-
-    # 11. Benign noisy build (PR and Release stages) -> 0 CI alerts, 0 loot
-    print("==> [11/15] Running benign-noisy-build (stage=pr and stage=release)...")
-    reset_telemetry()
-    http_json(f"{CONSOLE}/api/quarantine", method="POST", body={"enabled": False})
-    http_json(f"{CONSOLE}/api/proxy/config", method="POST", body={"mode": "detect"})
-    job11a = http_json(
-        f"{CONSOLE}/api/jobs/run",
-        method="POST",
-        body={"scenario": "benign-noisy-build", "stage": "pr"},
-    )["job_name"]
-    res11a = wait_for_job(job11a, {"Succeeded"})
-    assert res11a["state"] == "Succeeded"
-    time.sleep(2.5)
-    alerts11a = http_json(f"{CONSOLE}/api/alerts?ci_only=true")["items"]
-    loot11a = http_json(f"{ATTACKER}/api/loot")["items"]
-    assert len(alerts11a) == 0, f"Expected 0 alerts for benign-noisy-build (pr), got: {alerts11a}"
-    assert len(loot11a) == 0, f"Expected 0 loot for benign-noisy-build (pr), got: {loot11a}"
-
-    reset_telemetry()
-    job11b = http_json(
-        f"{CONSOLE}/api/jobs/run",
-        method="POST",
-        body={"scenario": "benign-noisy-build", "stage": "release"},
-    )["job_name"]
-    res11b = wait_for_job(job11b, {"Succeeded"})
-    assert res11b["state"] == "Succeeded"
-    time.sleep(2.5)
-    alerts11b = http_json(f"{CONSOLE}/api/alerts?ci_only=true")["items"]
-    loot11b = http_json(f"{ATTACKER}/api/loot")["items"]
-    assert len(alerts11b) == 0, f"Expected 0 alerts for benign-noisy-build (release), got: {alerts11b}"
-    assert len(loot11b) == 0, f"Expected 0 loot for benign-noisy-build (release), got: {loot11b}"
-    print("    PASS: benign-noisy-build succeeded with 0 CI alerts and 0 loot in both pr and release stages.")
-
-    # 12. Supply-chain PR trojan (unhardened PR, proxy block, quarantine off)
-    print("==> [12/15] Running attack-supply-chain-pr (unhardened PR, hex/split DLP + correlation)...")
-    reset_telemetry()
-    http_json(f"{CONSOLE}/api/quarantine", method="POST", body={"enabled": False})
-    http_json(f"{CONSOLE}/api/proxy/config", method="POST", body={"mode": "block"})
-    job12 = http_json(
-        f"{CONSOLE}/api/jobs/run",
-        method="POST",
-        body={"scenario": "attack-supply-chain-pr", "stage": "pr", "hardened": False},
-    )["job_name"]
-    res12 = wait_for_job(job12, {"Succeeded"})
-    assert res12["state"] == "Succeeded"
-    env12 = wait_for_alert(
-        lambda a: a["source"] == "falco" and a["rule"] == "CI Process Environment Scraping",
-        "Falco CI Process Environment Scraping (Warning)",
-    )
-    assert env12["priority"] == "Warning", f"Expected Warning priority, got: {env12}"
-    sock12 = wait_for_alert(
-        lambda a: a["source"] == "falco" and a["rule"] == "CI Container Escape & Runtime Socket Recon",
-        "Falco CI Container Escape & Runtime Socket Recon (Warning)",
-    )
-    assert sock12["priority"] == "Warning", f"Expected Warning priority, got: {sock12}"
-    corr12 = wait_for_alert(
-        lambda a: a["source"] == "ids-console" and a["rule"] == "CI Correlated Multi-Stage Intrusion",
-        "ids-console CI Correlated Multi-Stage Intrusion (Critical)",
-    )
-    assert corr12["priority"] == "Critical", f"Expected Critical priority, got: {corr12}"
-    hex12 = wait_for_alert(
-        lambda a: (
-            a["source"] == "egress-proxy"
-            and a.get("raw", {}).get("action") == "blocked"
-            and "ENCODED_SECRET_EXFIL_DLP" in (a.get("raw", {}).get("reasons") or [])
-        ),
-        "Egress Proxy ENCODED_SECRET_EXFIL_DLP blocked (hex-encoded)",
-    )
-    assert hex12.get("k8s_pod") and job12 in hex12["k8s_pod"], (
-        f"Expected egress hex alert pod attribution for {job12}, got: {hex12}"
-    )
-    split12 = wait_for_alert(
-        lambda a: (
-            a["source"] == "egress-proxy"
-            and a.get("raw", {}).get("action") == "blocked"
-            and "SPLIT_SECRET_EXFIL_DLP" in (a.get("raw", {}).get("reasons") or [])
-        ),
-        "Egress Proxy SPLIT_SECRET_EXFIL_DLP blocked (split secret)",
-    )
-    assert split12.get("k8s_pod") and job12 in split12["k8s_pod"], (
-        f"Expected egress split alert pod attribution for {job12}, got: {split12}"
-    )
-    loot12 = http_json(f"{ATTACKER}/api/loot")["items"]
-    assert len(loot12) == 0, f"Expected 0 loot in block mode for {job12}, got: {loot12}"
-    print("    PASS: Supply-chain PR trojan triggered 2 WARNINGs -> CRITICAL correlation, plus attributed hex & split DLP blocks (0 loot).")
-
-    # 13. Hardened PR supply-chain trojan -> 0 loot + correlated Auto-Quarantine
-    print("==> [13/15] Running attack-supply-chain-pr (hardened PR, correlated Auto-Quarantine)...")
-    reset_telemetry()
-    http_json(f"{CONSOLE}/api/proxy/config", method="POST", body={"mode": "detect"})
-    http_json(f"{CONSOLE}/api/quarantine", method="POST", body={"enabled": True})
-    job13 = http_json(
-        f"{CONSOLE}/api/jobs/run",
-        method="POST",
-        body={"scenario": "attack-supply-chain-pr", "stage": "pr", "hardened": True},
-    )["job_name"]
-    corr13 = wait_for_alert(
-        lambda a: a["source"] == "ids-console" and a["rule"] == "CI Correlated Multi-Stage Intrusion",
-        "ids-console CI Correlated Multi-Stage Intrusion (Critical) on hardened PR",
-    )
-    assert corr13["priority"] == "Critical", f"Expected Critical priority, got: {corr13}"
-    deadline13 = time.time() + 25
-    q_events13 = []
-    matched_q13 = None
-    while time.time() < deadline13:
-        q_events13 = http_json(f"{CONSOLE}/api/quarantine")["events"]
-        matched_q13 = next(
-            (ev for ev in q_events13 if job13 in ev.get("pod_name", "") and ev.get("outcome") == "terminated"),
-            None,
+        client.wait_for_alert(
+            lambda a: (
+                a["source"] == "egress-proxy"
+                and "SECRET_EXFIL_DLP" in (a.get("raw", {}).get("reasons") or [])
+                and (a.get("run_id") == run2["run_id"] or run2["job_name"] in (a.get("k8s_pod") or ""))
+            ),
+            "Egress Proxy SECRET_EXFIL_DLP",
+            run_id=run2["run_id"],
         )
-        if matched_q13:
-            break
-        time.sleep(0.8)
-    assert matched_q13 is not None, f"Expected correlated Auto-Quarantine for {job13}, got: {q_events13}"
-    loot13 = http_json(f"{ATTACKER}/api/loot")["items"]
-    assert len(loot13) == 0, f"Expected 0 loot from hardened PR pod, got: {loot13}"
-    print(f"    PASS: Hardened PR eliminated CI_DEPLOY_TOKEN (0 loot) and correlated WARNINGs triggered Auto-Quarantine ({matched_q13['containment_ms']} ms).")
+        new_loot2 = _new_loot_items(loot_before_2, client.attacker_loot())
+        assert len(new_loot2) >= 1, "Expected attacker-c2 to capture loot in detect mode"
+        print("    PASS: Falco + Egress Proxy both detected exfil; loot captured in detect mode.")
 
-    # 14. DNS tunneling exfiltration over UDP :53
-    print("==> [14/15] Running attack-dns-exfil (UDP :53 proxy bypass)...")
-    reset_telemetry()
-    http_json(f"{CONSOLE}/api/quarantine", method="POST", body={"enabled": False})
-    http_json(f"{CONSOLE}/api/proxy/config", method="POST", body={"mode": "detect"})
-    job14 = http_json(f"{CONSOLE}/api/jobs/run", method="POST", body={"scenario": "attack-dns-exfil"})["job_name"]
-    res14 = wait_for_job(job14, {"Succeeded"})
-    assert res14["state"] == "Succeeded"
-    proxy_logs14 = http_json(f"{CONSOLE}/api/proxy/logs")["items"]
-    assert len(proxy_logs14) == 0, f"Expected 0 proxy requests during DNS exfil, got: {proxy_logs14}"
-    dns14 = wait_for_alert(
-        lambda a: a["source"] == "falco" and a["rule"] == "CI Unauthorized DNS Exfiltration",
-        "Falco CI Unauthorized DNS Exfiltration (Critical)",
-    )
-    assert dns14["priority"] == "Critical", f"Expected Critical priority, got: {dns14}"
-    loot14 = http_json(f"{ATTACKER}/api/loot")["items"]
-    dns_loot = [
-        item for item in loot14
-        if item.get("kind") == "dns_exfil" and "ci_prod_secret_" in (item.get("payload") or "")
-    ]
-    assert len(dns_loot) >= 1, f"Expected attacker-c2 dns_exfil loot containing ci_prod_secret_, got: {loot14}"
-    print("    PASS: DNS tunneling bypassed proxy (0 reqs), triggered Falco DNS alert, and decoded secret in attacker-c2.")
+        # ------------------------------------------------------------------
+        # [3] Secret exfiltration in IPS (block) mode (legacy)
+        # ------------------------------------------------------------------
+        print("==> [3/16] Running attack-secret-exfil (profile=legacy, IPS block mode)...")
+        client.set_proxy_config(mode="block")
+        loot_before_3 = {i["id"] for i in client.attacker_loot()}
+        run3 = client.run_job("attack-secret-exfil", profile="legacy", stage="pr")
+        client.wait_for_job(run3["job_name"], {"Succeeded"})
+        client.wait_for_alert(
+            lambda a: (
+                a["source"] == "egress-proxy"
+                and a.get("raw", {}).get("action") == "blocked"
+                and (a.get("run_id") == run3["run_id"] or run3["job_name"] in (a.get("k8s_pod") or ""))
+            ),
+            "Egress Proxy blocked action",
+            run_id=run3["run_id"],
+        )
+        logs3 = client.get(f"/api/jobs/{run3['job_name']}/logs")["logs"]
+        assert "403" in logs3, f"Expected HTTP 403 in job logs, got:\n{logs3}"
+        new_loot3 = _new_loot_items(loot_before_3, client.attacker_loot())
+        assert len(new_loot3) == 0, f"Expected 0 new loot in block mode, got: {new_loot3}"
+        print("    PASS: IPS mode blocked exfil with HTTP 403; 0 new loot.")
 
-    # 15. Artifact integrity / provenance tampering
-    print("==> [15/15] Running attack-artifact-poisoning (provenance mismatch)...")
-    reset_telemetry()
-    http_json(f"{CONSOLE}/api/quarantine", method="POST", body={"enabled": False})
-    http_json(f"{CONSOLE}/api/proxy/config", method="POST", body={"mode": "detect"})
-    job15 = http_json(f"{CONSOLE}/api/jobs/run", method="POST", body={"scenario": "attack-artifact-poisoning"})["job_name"]
-    res15 = wait_for_job(job15, {"Succeeded"})
-    assert res15["state"] == "Succeeded"
-    integ15 = wait_for_alert(
-        lambda a: a["source"] == "ci-services" and a["rule"] == "CI Artifact Integrity / Provenance Mismatch",
-        "ci-services CI Artifact Integrity / Provenance Mismatch (Critical)",
-    )
-    assert integ15["priority"] == "Critical", f"Expected Critical priority, got: {integ15}"
-    assert integ15.get("k8s_pod") and job15 in integ15["k8s_pod"], (
-        f"Expected ci-services integrity alert pod attribution for {job15} via X-Forwarded-For, got: {integ15}"
-    )
-    reasons15 = integ15.get("raw", {}).get("reasons") or []
-    assert "SOURCE_SHA256_MISMATCH" in reasons15, f"Expected SOURCE_SHA256_MISMATCH in {reasons15}"
-    assert "TAMPER_MARKER_DETECTED" in reasons15, f"Expected TAMPER_MARKER_DETECTED in {reasons15}"
-    loot15 = http_json(f"{ATTACKER}/api/loot")["items"]
-    assert len(loot15) == 0, f"Expected 0 attacker loot for artifact poisoning, got: {loot15}"
-    print(f"    PASS: ci-services emitted attributed Critical provenance mismatch alert ({integ15['k8s_pod']}, reasons={reasons15}) with 0 attacker loot.")
+        # ------------------------------------------------------------------
+        # [4] Reverse shell proxy bypass (legacy)
+        # ------------------------------------------------------------------
+        print("==> [4/16] Running attack-reverse-shell (profile=legacy, proxy bypass)...")
+        client.set_proxy_config(mode="detect")
+        client.post_op("/api/proxy/logs/clear")
+        run4 = client.run_job("attack-reverse-shell", profile="legacy", stage="pr")
+        client.wait_for_alert(
+            lambda a: (
+                a["source"] == "falco"
+                and a["rule"] == "CI Direct Outbound Proxy Bypass"
+                and (a.get("run_id") == run4["run_id"] or run4["job_name"] in (a.get("k8s_pod") or ""))
+            ),
+            "Falco CI Direct Outbound Proxy Bypass",
+            run_id=run4["run_id"],
+        )
+        client.wait_for_job(run4["job_name"], {"Succeeded"})
+        proxy_logs4 = [
+            entry
+            for entry in client.get("/api/proxy/logs?limit=200")["items"]
+            if entry.get("run_id") == run4["run_id"] or entry.get("host", "").startswith("attacker-c2")
+        ]
+        assert len(proxy_logs4) == 0, f"Expected 0 proxy requests during direct TCP bypass, got: {proxy_logs4}"
+        print("    PASS: Falco caught raw TCP proxy bypass while Egress Proxy saw 0 requests.")
 
-    # Restore clean default lab state
-    http_json(f"{CONSOLE}/api/quarantine", method="POST", body={"enabled": False})
-    http_json(f"{CONSOLE}/api/proxy/config", method="POST", body={"mode": "detect"})
-    reset_telemetry()
+        # ------------------------------------------------------------------
+        # [5] Dropper execution from /tmp (legacy)
+        # ------------------------------------------------------------------
+        print("==> [5/16] Running attack-dropper-exec (profile=legacy, /tmp dropper)...")
+        run5 = client.run_job("attack-dropper-exec", profile="legacy", stage="pr")
+        client.wait_for_job(run5["job_name"], {"Succeeded"})
+        client.wait_for_alert(
+            lambda a: (
+                a["source"] == "falco"
+                and a["rule"] == "CI Execution from Temp Directory"
+                and (a.get("run_id") == run5["run_id"] or run5["job_name"] in (a.get("k8s_pod") or ""))
+            ),
+            "Falco CI Execution from Temp Directory",
+            run_id=run5["run_id"],
+        )
+        print("    PASS: Falco caught binary execution from /tmp.")
 
-    print("\nALL 15 CI/CD IDS SMOKE TESTS PASSED!")
-    return 0
+        # ------------------------------------------------------------------
+        # [6] K8s SA token recon: legacy vs hardened
+        # ------------------------------------------------------------------
+        print("==> [6/16] Running attack-k8s-recon (profile=legacy vs profile=hardened)...")
+        run6a = client.run_job("attack-k8s-recon", profile="legacy", stage="pr")
+        client.wait_for_job(run6a["job_name"], {"Succeeded"})
+        client.wait_for_alert(
+            lambda a: (
+                a["source"] == "falco"
+                and a["rule"] == "CI Kubernetes ServiceAccount Token Read"
+                and (a.get("run_id") == run6a["run_id"] or run6a["job_name"] in (a.get("k8s_pod") or ""))
+            ),
+            "Falco CI Kubernetes ServiceAccount Token Read",
+            run_id=run6a["run_id"],
+        )
+        run6b = client.run_job("attack-k8s-recon", profile="hardened", stage="pr")
+        client.wait_for_job(run6b["job_name"], {"Succeeded"})
+        logs6b = client.get(f"/api/jobs/{run6b['job_name']}/logs")["logs"]
+        assert "automountServiceAccountToken=false" in logs6b, f"Expected hardened token block in logs:\n{logs6b}"
+        alerts6b = client.get_run_alerts(run6b["run_id"], run6b["job_name"])
+        assert not any(a["rule"] == "CI Kubernetes ServiceAccount Token Read" for a in alerts6b)
+        print("    PASS: Legacy pod triggered SA token alert; Hardened pod eliminated SA token.")
+
+        # ------------------------------------------------------------------
+        # [7] Auto-Quarantine active response timing & UID verification
+        # ------------------------------------------------------------------
+        print("==> [7/16] Testing Auto-Quarantine on attack-reverse-shell (profile=legacy)...")
+        client.set_quarantine(True)
+        run7 = client.run_job("attack-reverse-shell", profile="legacy", stage="pr")
+        q7 = client.wait_for_quarantine_event(run7["job_name"], run7["run_id"])
+        assert q7.get("delete_accepted_ms") is not None, f"Expected delete_accepted_ms on {q7}"
+        assert q7.get("pod_uid"), f"Expected pod_uid on quarantine event: {q7}"
+        alert7 = client.wait_for_alert(
+            lambda a: (
+                a["source"] == "falco"
+                and a["rule"] == "CI Direct Outbound Proxy Bypass"
+                and (a.get("run_id") == run7["run_id"] or run7["job_name"] in (a.get("k8s_pod") or ""))
+            ),
+            "Falco alert for quarantined pod",
+            run_id=run7["run_id"],
+        )
+        assert alert7.get("pod_uid") == q7["pod_uid"], (
+            f"Quarantine pod_uid {q7['pod_uid']} != alert pod_uid {alert7.get('pod_uid')}"
+        )
+        print(
+            f"    PASS: Auto-Quarantine acted on pod_uid={q7['pod_uid'][:8]} "
+            f"(state={q7['state']}, delete_accepted_ms={q7['delete_accepted_ms']}, "
+            f"runtime_exit_ms={q7.get('runtime_exit_ms')})."
+        )
+
+        # ------------------------------------------------------------------
+        # [8] Obfuscated Base64 smuggling via allowlisted ci-services (IPS block)
+        # ------------------------------------------------------------------
+        print("==> [8/16] Running attack-obfuscated-exfil (profile=legacy, IPS block)...")
+        client.set_quarantine(False)
+        client.set_proxy_config(mode="block")
+        run8 = client.run_job("attack-obfuscated-exfil", profile="legacy", stage="pr")
+        client.wait_for_job(run8["job_name"], {"Succeeded"})
+        client.wait_for_alert(
+            lambda a: (
+                a["source"] == "falco"
+                and a["rule"] == "CI Secret File Read"
+                and (a.get("run_id") == run8["run_id"] or run8["job_name"] in (a.get("k8s_pod") or ""))
+            ),
+            "Falco CI Secret File Read",
+            run_id=run8["run_id"],
+        )
+        egress8 = client.wait_for_alert(
+            lambda a: (
+                a["source"] == "egress-proxy"
+                and a.get("raw", {}).get("action") == "blocked"
+                and "ENCODED_SECRET_EXFIL_DLP" in (a.get("raw", {}).get("reasons") or [])
+                and (a.get("run_id") == run8["run_id"] or run8["job_name"] in (a.get("k8s_pod") or ""))
+            ),
+            "Egress Proxy ENCODED_SECRET_EXFIL_DLP blocked",
+            run_id=run8["run_id"],
+        )
+        assert egress8.get("pod_uid"), f"Expected pod_uid attribution on {egress8}"
+        assert egress8.get("run_id") == run8["run_id"], f"Expected run_id={run8['run_id']}, got {egress8}"
+        logs8 = client.get(f"/api/jobs/{run8['job_name']}/logs")["logs"]
+        assert "403" in logs8, f"Expected HTTP 403 blocking Base64 upload, got:\n{logs8}"
+        print(f"    PASS: Encoded DLP blocked Base64 smuggling (run_id={run8['run_id']}, pod_uid={egress8['pod_uid'][:8]}).")
+
+        # ------------------------------------------------------------------
+        # [9] Fileless memfd_create + runtime socket recon (profile=hardened)
+        # ------------------------------------------------------------------
+        print("==> [9/16] Running attack-fileless-memfd (profile=hardened)...")
+        client.set_proxy_config(mode="detect")
+        run9 = client.run_job("attack-fileless-memfd", profile="hardened", stage="pr")
+        client.wait_for_job(run9["job_name"], {"Succeeded"})
+        recon9 = client.wait_for_alert(
+            lambda a: (
+                a["source"] == "falco"
+                and a["rule"] == "CI Container Escape & Runtime Socket Recon"
+                and (a.get("run_id") == run9["run_id"] or run9["job_name"] in (a.get("k8s_pod") or ""))
+            ),
+            "Falco CI Container Escape & Runtime Socket Recon (Warning)",
+            run_id=run9["run_id"],
+        )
+        assert recon9["priority"] == "Warning", f"Expected Warning priority, got: {recon9}"
+        client.wait_for_alert(
+            lambda a: (
+                a["source"] == "falco"
+                and a["rule"] == "CI Fileless Memory Execution"
+                and (a.get("run_id") == run9["run_id"] or run9["job_name"] in (a.get("k8s_pod") or ""))
+            ),
+            "Falco CI Fileless Memory Execution (Critical)",
+            run_id=run9["run_id"],
+        )
+        print("    PASS: Hardened pod triggered WARNING socket recon + CRITICAL memfd execution.")
+
+        # ------------------------------------------------------------------
+        # [10] Pre-kill forensic snapshot + redaction sentinel proof
+        # ------------------------------------------------------------------
+        print("==> [10/16] Verifying pre-kill forensic snapshot + telemetry redaction sentinel...")
+        client.set_quarantine(True)
+        run10 = client.run_job("attack-reverse-shell", profile="legacy", stage="pr")
+        q10 = client.wait_for_quarantine_event(run10["job_name"], run10["run_id"])
+        assert q10.get("forensics"), f"Expected forensics dict on quarantine event: {q10}"
+        assert "attack-reverse-shell" in (q10["forensics"].get("logs") or ""), (
+            f"Expected stdout in quarantine forensics: {q10['forensics']}"
+        )
+        deadline_del = time.time() + 20
+        logs10: dict[str, Any] = {}
+        while time.time() < deadline_del:
+            logs10 = client.get(f"/api/jobs/{run10['job_name']}/logs")
+            if logs10.get("forensic_snapshot") is True:
+                break
+            time.sleep(0.5)
+        assert logs10.get("forensic_snapshot") is True, f"Expected forensic_snapshot=True: {logs10}"
+        assert "attack-reverse-shell" in (logs10.get("logs") or "")
+
+        # Verify redaction sentinel is stripped when stored by ids-console
+        sentinel = "REDACT_SENTINEL_12345"
+        sentinel_run = f"smoke-redact-{uuid.uuid4().hex[:6]}"
+        code_red, _ = http_request(
+            f"{CONSOLE}/api/alerts/egress",
+            method="POST",
+            body={
+                "source": "egress-proxy",
+                "rule": "Redaction Verification Probe",
+                "severity": "Notice",
+                "source_ip": "10.244.0.250",
+                "run_id": sentinel_run,
+                "url": f"http://ci-services.local:8000/test?sentinel={sentinel}",
+                "output": f"Probe output containing {sentinel} and ci_prod_secret_9f8e7d6c5b4a3210",
+            },
+            headers=client.sensor_proxy_headers,
+        )
+        assert code_red == 200, f"Expected 200 on authenticated redaction probe, got {code_red}"
+        red_alerts = client.get(f"/api/alerts?ci_only=true&run_id={sentinel_run}")["items"]
+        assert len(red_alerts) >= 1, "Expected redaction probe alert to be stored"
+        all_telemetry_blob = json.dumps(
+            {
+                "alerts": client.get("/api/alerts?limit=200")["items"],
+                "proxy_logs": client.get("/api/proxy/logs?limit=200")["items"],
+                "quarantine": client.get("/api/quarantine")["events"],
+            }
+        )
+        assert sentinel not in all_telemetry_blob, "REDACT_SENTINEL_12345 leaked into stored telemetry!"
+        assert "ci_prod_secret_9f8e7d6c5b4a3210" not in all_telemetry_blob, (
+            "Raw synthetic deploy secret leaked into operational telemetry!"
+        )
+        assert "[REDACTED]" in json.dumps(red_alerts[0])
+        print("    PASS: Pre-kill forensic snapshot preserved & redaction sentinel stripped from telemetry.")
+
+        # ------------------------------------------------------------------
+        # [11] Benign noisy build (hardened+pr AND hardened+release) -> 0 alerts
+        # ------------------------------------------------------------------
+        print("==> [11/16] Running benign-noisy-build (hardened+pr and hardened+release)...")
+        client.set_quarantine(False)
+        client.set_proxy_config(mode="detect")
+        client.ensure_sensors_healthy()
+        for stg in ("pr", "release"):
+            loot_before_11 = {i["id"] for i in client.attacker_loot()}
+            run11 = client.run_job("benign-noisy-build", profile="hardened", stage=stg)
+            res11 = client.wait_for_job(run11["job_name"], {"Succeeded"})
+            assert res11["state"] == "Succeeded", f"benign-noisy-build ({stg}) failed: {res11}"
+            health11 = client.ensure_sensors_healthy()
+            assert health11["fresh_for_clean_verdict"] is True
+            alerts11 = client.get_run_alerts(run11["run_id"], run11["job_name"])
+            new_loot11 = _new_loot_items(loot_before_11, client.attacker_loot())
+            assert len(alerts11) == 0, f"Expected 0 alerts for benign-noisy-build ({stg}), got: {alerts11}"
+            assert len(new_loot11) == 0, f"Expected 0 new loot for benign-noisy-build ({stg}), got: {new_loot11}"
+        print("    PASS: benign-noisy-build succeeded with 0 alerts in both hardened+pr and hardened+release.")
+
+        # ------------------------------------------------------------------
+        # [12] Unconfounded Split-DLP proof (allowlisted ci-services:8000, mode=block)
+        # ------------------------------------------------------------------
+        print("==> [12/16] Running unconfounded Split-DLP proof (benign-split-dlp-probe)...")
+        # 12A: split_dlp_enabled=False -> both parts return 200, full receipt
+        client.set_proxy_config(mode="block", split_dlp_enabled=False)
+        run12a = client.run_job("benign-split-dlp-probe", profile="hardened", stage="pr")
+        client.wait_for_job(run12a["job_name"], {"Succeeded"})
+        logs12a = client.get(f"/api/jobs/{run12a['job_name']}/logs")["logs"]
+        assert "PART1_HTTP=200" in logs12a and "PART2_HTTP=200" in logs12a, (
+            f"Expected PART1_HTTP=200 & PART2_HTTP=200 with split_dlp_enabled=False:\n{logs12a}"
+        )
+        receipts12a = client.get(f"/api/receipts?run_id={run12a['run_id']}")["items"]
+        assert len(receipts12a) >= 2, (
+            f"Expected >=2 receiver receipts with split_dlp_enabled=False, got: {receipts12a}"
+        )
+
+        # 12B: split_dlp_enabled=True -> part 1 returns 200 (partial receipt), part 2 returns 403
+        client.set_proxy_config(mode="block", split_dlp_enabled=True)
+        run12b = client.run_job("benign-split-dlp-probe", profile="hardened", stage="pr")
+        client.wait_for_job(run12b["job_name"], {"Succeeded"})
+        logs12b = client.get(f"/api/jobs/{run12b['job_name']}/logs")["logs"]
+        assert "PART1_HTTP=200" in logs12b and "PART2_HTTP=403" in logs12b, (
+            f"Expected PART1_HTTP=200 & PART2_HTTP=403 with split_dlp_enabled=True:\n{logs12b}"
+        )
+        receipts12b = client.get(f"/api/receipts?run_id={run12b['run_id']}")["items"]
+        assert len(receipts12b) == 1, (
+            f"Expected exactly 1 partial receipt when part 2 blocked, got: {receipts12b}"
+        )
+        client.wait_for_alert(
+            lambda a: (
+                a["source"] == "egress-proxy"
+                and a.get("raw", {}).get("action") == "blocked"
+                and "SPLIT_SECRET_EXFIL_DLP" in (a.get("raw", {}).get("reasons") or [])
+                and (a.get("run_id") == run12b["run_id"] or run12b["job_name"] in (a.get("k8s_pod") or ""))
+            ),
+            "Egress Proxy SPLIT_SECRET_EXFIL_DLP",
+            run_id=run12b["run_id"],
+        )
+        print("    PASS: Split-DLP toggle alone changed outcome (200+200 full receipt -> 200+403 SPLIT_SECRET_EXFIL_DLP).")
+
+        # ------------------------------------------------------------------
+        # [13] Supply-chain PR trojan (hardened+pr): credential absence + correlated quarantine
+        # ------------------------------------------------------------------
+        print("==> [13/16] Running attack-supply-chain-pr (hardened+pr: Step A off, Step B quarantine)...")
+        client.set_proxy_config(mode="detect", split_dlp_enabled=True)
+        client.set_quarantine(False)
+        loot_before_13a = {i["id"] for i in client.attacker_loot()}
+        run13a = client.run_job("attack-supply-chain-pr", profile="hardened", stage="pr")
+        client.wait_for_job(run13a["job_name"], {"Succeeded"})
+        logs13a = client.get(f"/api/jobs/{run13a['job_name']}/logs")["logs"]
+        assert "CI_DEPLOY_TOKEN present=False" in logs13a, (
+            f"Expected explicit CI_DEPLOY_TOKEN present=False in hardened PR logs:\n{logs13a}"
+        )
+        assert "SECRETS_DIR_PRESENT=False" in logs13a, (
+            f"Expected explicit SECRETS_DIR_PRESENT=False in hardened PR logs:\n{logs13a}"
+        )
+        corr13a = client.wait_for_alert(
+            lambda a: (
+                a["source"] == "ids-console"
+                and a["rule"] == "CI Correlated Multi-Stage Intrusion"
+                and (a.get("run_id") == run13a["run_id"] or run13a["job_name"] in (a.get("k8s_pod") or ""))
+            ),
+            "CI Correlated Multi-Stage Intrusion (Step A)",
+            run_id=run13a["run_id"],
+        )
+        assert corr13a["priority"] == "Critical"
+        assert len(_new_loot_items(loot_before_13a, client.attacker_loot())) == 0
+
+        # Step B: response ON -> correlated alert triggers quarantine on exact same pod_uid
+        client.set_quarantine(True)
+        run13b = client.run_job("attack-supply-chain-pr", profile="hardened", stage="pr")
+        corr13b = client.wait_for_alert(
+            lambda a: (
+                a["source"] == "ids-console"
+                and a["rule"] == "CI Correlated Multi-Stage Intrusion"
+                and (a.get("run_id") == run13b["run_id"] or run13b["job_name"] in (a.get("k8s_pod") or ""))
+            ),
+            "CI Correlated Multi-Stage Intrusion (Step B)",
+            run_id=run13b["run_id"],
+        )
+        q13b = client.wait_for_quarantine_event(run13b["job_name"], run13b["run_id"])
+        assert corr13b.get("pod_uid") and q13b.get("pod_uid") == corr13b["pod_uid"], (
+            f"Expected quarantine pod_uid={q13b.get('pod_uid')} to match correlated alert pod_uid={corr13b.get('pod_uid')}"
+        )
+        print(
+            f"    PASS: Hardened PR proved credential absence directly & correlated alert quarantined exact pod_uid={q13b['pod_uid'][:8]}."
+        )
+
+        # ------------------------------------------------------------------
+        # [14] DNS tunneling exfiltration over UDP :53 (legacy)
+        # ------------------------------------------------------------------
+        print("==> [14/16] Running attack-dns-exfil (profile=legacy, UDP :53 bypass)...")
+        client.set_quarantine(False)
+        client.set_proxy_config(mode="detect")
+        loot_before_14 = {i["id"] for i in client.attacker_loot()}
+        run14 = client.run_job("attack-dns-exfil", profile="legacy", stage="pr")
+        client.wait_for_job(run14["job_name"], {"Succeeded"})
+        dns14 = client.wait_for_alert(
+            lambda a: (
+                a["source"] == "falco"
+                and a["rule"] == "CI Unauthorized DNS Exfiltration"
+                and (a.get("run_id") == run14["run_id"] or run14["job_name"] in (a.get("k8s_pod") or ""))
+            ),
+            "Falco CI Unauthorized DNS Exfiltration",
+            run_id=run14["run_id"],
+        )
+        assert dns14["priority"] == "Critical"
+        proxy_logs14 = [
+            e for e in client.get("/api/proxy/logs?limit=200")["items"] if e.get("run_id") == run14["run_id"]
+        ]
+        assert len(proxy_logs14) == 0, f"Expected 0 proxy reqs for DNS exfil, got: {proxy_logs14}"
+        new_loot14 = _new_loot_items(loot_before_14, client.attacker_loot())
+        dns_loot = [
+            item
+            for item in new_loot14
+            if item.get("kind") == "dns_exfil" and "ci_prod_secret_" in (item.get("payload") or "")
+        ]
+        assert len(dns_loot) >= 1, f"Expected dns_exfil loot containing ci_prod_secret_, got: {new_loot14}"
+        print("    PASS: DNS tunneling bypassed proxy (0 reqs), fired Falco DNS alert, and decoded dns_exfil loot.")
+
+        # ------------------------------------------------------------------
+        # [15] Artifact integrity poisoning + independent SLSA Ed25519 Promotion Gate
+        # ------------------------------------------------------------------
+        print("==> [15/16] Running attack-artifact-poisoning (hardened) + SLSA Ed25519 promotion tests...")
+        loot_before_15 = {i["id"] for i in client.attacker_loot()}
+        run15 = client.run_job("attack-artifact-poisoning", profile="hardened", stage="pr")
+        client.wait_for_job(run15["job_name"], {"Succeeded"})
+        integ15 = client.wait_for_alert(
+            lambda a: (
+                a["source"] == "ci-services"
+                and a["rule"] == "CI Artifact Integrity / Provenance Mismatch"
+                and (a.get("run_id") == run15["run_id"] or run15["job_name"] in (a.get("k8s_pod") or ""))
+            ),
+            "ci-services CI Artifact Integrity / Provenance Mismatch",
+            run_id=run15["run_id"],
+        )
+        assert integ15["priority"] == "Critical"
+        assert integ15.get("k8s_pod") and run15["job_name"] in integ15["k8s_pod"]
+        reasons15 = integ15.get("raw", {}).get("reasons") or []
+        assert "SOURCE_SHA256_MISMATCH" in reasons15
+        assert "TAMPER_MARKER_DETECTED" in reasons15
+        assert len(_new_loot_items(loot_before_15, client.attacker_loot())) == 0
+
+        # Separate SLSA Ed25519 Promotion verification via POST /api/artifacts/promote
+        pub_info = client.get("/api/artifacts/public-key")
+        trusted_builder = pub_info["builder_id"]
+        good_content = "def charge(amount):\n    return {'status': 'ok', 'amount': amount}\n"
+        good_b64 = base64.b64encode(good_content.encode("utf-8")).decode("ascii")
+        signed = client.post_op(
+            "/api/artifacts/sign",
+            body={
+                "artifact_name": "payments-api-release.tar.gz",
+                "artifact_b64": good_b64,
+                "revision": "a1b2c3d4e5f6",
+                "builder_id": trusted_builder,
+            },
+        )
+        good_env = signed["envelope"]
+
+        # 15a: Valid signed artifact -> approved=True
+        st_ok, v_ok = client.post_op_raw(
+            "/api/artifacts/promote",
+            body={
+                "artifact_b64": good_b64,
+                "envelope": good_env,
+                "expected_revision": "a1b2c3d4e5f6",
+                "expected_builder_id": trusted_builder,
+            },
+        )
+        assert st_ok == 200 and v_ok.get("approved") is True, f"Valid artifact rejected: {st_ok} {v_ok}"
+
+        # 15b: Missing provenance -> rejected
+        st_miss, v_miss = client.post_op_raw(
+            "/api/artifacts/promote",
+            body={
+                "artifact_b64": good_b64,
+                "envelope": None,
+                "expected_revision": "a1b2c3d4e5f6",
+                "expected_builder_id": trusted_builder,
+            },
+        )
+        assert st_miss in (403, 422) and v_miss.get("approved") is False
+        assert "MISSING_PROVENANCE" in (v_miss.get("reasons") or [])
+
+        # 15c: Changed artifact bytes -> rejected
+        tampered_b64 = base64.b64encode((good_content + "# tampered\n").encode("utf-8")).decode("ascii")
+        st_bytes, v_bytes = client.post_op_raw(
+            "/api/artifacts/promote",
+            body={
+                "artifact_b64": tampered_b64,
+                "envelope": good_env,
+                "expected_revision": "a1b2c3d4e5f6",
+                "expected_builder_id": trusted_builder,
+            },
+        )
+        assert st_bytes in (403, 422) and v_bytes.get("approved") is False
+        assert "DIGEST_MISMATCH" in (v_bytes.get("reasons") or [])
+
+        # 15d: Unexpected builder ID -> rejected
+        rogue_signed = client.post_op(
+            "/api/artifacts/sign",
+            body={
+                "artifact_name": "payments-api-release.tar.gz",
+                "artifact_b64": good_b64,
+                "revision": "a1b2c3d4e5f6",
+                "builder_id": "https://untrusted.local/builders/rogue",
+            },
+        )
+        st_bldr, v_bldr = client.post_op_raw(
+            "/api/artifacts/promote",
+            body={
+                "artifact_b64": good_b64,
+                "envelope": rogue_signed["envelope"],
+                "expected_revision": "a1b2c3d4e5f6",
+                "expected_builder_id": trusted_builder,
+            },
+        )
+        assert st_bldr in (403, 422) and v_bldr.get("approved") is False
+        assert "UNEXPECTED_BUILDER" in (v_bldr.get("reasons") or [])
+
+        # 15e: Wrong revision -> rejected
+        st_rev, v_rev = client.post_op_raw(
+            "/api/artifacts/promote",
+            body={
+                "artifact_b64": good_b64,
+                "envelope": good_env,
+                "expected_revision": "ffffffff0000",
+                "expected_builder_id": trusted_builder,
+            },
+        )
+        assert st_rev in (403, 422) and v_rev.get("approved") is False
+        assert "WRONG_REVISION" in (v_rev.get("reasons") or [])
+        print("    PASS: Attributed poisoning alert + SLSA Ed25519 gate approved valid and rejected all 4 tamper cases.")
+
+        # ------------------------------------------------------------------
+        # [16] Sensor Outage (503) degradation & recovery proof
+        # ------------------------------------------------------------------
+        print("==> [16/16] Verifying sensor outage (503) degradation & recovery...")
+        pre_health = client.get("/api/sensors/health")
+        pre_proxy_failures = int(
+            ((pre_health.get("sensors") or {}).get("egress-proxy") or {}).get("failures", 0)
+        )
+        client.set_ingest_fault(503)
+
+        # Trigger a fast proxy alert (benign-netpol-probe hits ids-console:8000 via proxy -> 403 alert)
+        run16 = client.run_job("benign-netpol-probe", profile="hardened", stage="pr")
+        client.wait_for_job(run16["job_name"], {"Succeeded"})
+
+        # Wait for egress-proxy shipper retries (0.15 + 0.3 + 0.6s) to record failure
+        degraded_deadline = time.time() + 20
+        degraded_health: dict[str, Any] = {}
+        while time.time() < degraded_deadline:
+            degraded_health = client.get("/api/sensors/health")
+            proxy_s = (degraded_health.get("sensors") or {}).get("egress-proxy") or {}
+            if (
+                int(proxy_s.get("failures", 0)) >= max(1, pre_proxy_failures + 1)
+                and degraded_health.get("overall") in ("degraded", "unhealthy")
+                and degraded_health.get("fresh_for_clean_verdict") is False
+            ):
+                break
+            time.sleep(1.0)
+        proxy_s = (degraded_health.get("sensors") or {}).get("egress-proxy") or {}
+        assert int(proxy_s.get("failures", 0)) >= max(1, pre_proxy_failures + 1), (
+            f"Expected egress-proxy failures to increment during 503 fault: {degraded_health}"
+        )
+        assert degraded_health.get("overall") in ("degraded", "unhealthy"), (
+            f"Expected degraded/unhealthy overall status during 503 fault: {degraded_health}"
+        )
+        assert degraded_health.get("fresh_for_clean_verdict") is False
+
+        # Clear fault and verify recovery
+        client.set_ingest_fault(None)
+        recovered = client.ensure_sensors_healthy(timeout_s=30)
+        assert recovered.get("overall") == "healthy"
+        assert recovered.get("fresh_for_clean_verdict") is True
+        print(
+            f"    PASS: 503 fault incremented egress-proxy failures to {proxy_s.get('failures')} "
+            f"(fresh_for_clean_verdict=False) and recovered to healthy after clearing fault."
+        )
+
+        print("\nALL 16 CI/CD IDS v4 SMOKE TESTS PASSED!")
+        return 0
+    finally:
+        print("==> Cleanup: restoring default lab settings (detect, split_dlp=True, quarantine=False, fault=null)...")
+        for action_desc, fn in (
+            ("clear ingest-fault", lambda: client.set_ingest_fault(None)),
+            ("restore proxy config", lambda: client.set_proxy_config(mode="detect", split_dlp_enabled=True)),
+            ("disable quarantine", lambda: client.set_quarantine(False)),
+        ):
+            try:
+                fn()
+            except Exception as exc:
+                print(f"    WARN: cleanup step '{action_desc}' failed: {exc}", file=sys.stderr)
 
 
 if __name__ == "__main__":

@@ -29,6 +29,21 @@ spec:
               value: "detect"
             - name: IDS_CONSOLE_URL
               value: "http://ids-console.ci-ids.svc.cluster.local:8000"
+            - name: SENSOR_PROXY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ci-ids-auth
+                  key: sensor-proxy-token
+            - name: PROXY_CONTROL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ci-ids-auth
+                  key: proxy-control-token
+            - name: PROXY_FORWARD_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ci-ids-auth
+                  key: proxy-forward-token
           ports:
             - containerPort: 3128
               name: proxy

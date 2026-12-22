@@ -27,6 +27,21 @@ spec:
               value: "ci"
             - name: IDS_CONSOLE_URL
               value: "http://ids-console.ci-ids.svc.cluster.local:8000"
+            - name: SENSOR_CISERVICES_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ci-system-auth
+                  key: sensor-ciservices-token
+            - name: PROXY_CONTROL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ci-system-auth
+                  key: proxy-control-token
+            - name: PROXY_FORWARD_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ci-system-auth
+                  key: proxy-forward-token
           ports:
             - containerPort: 8000
               name: http
@@ -84,6 +99,11 @@ spec:
               value: "4444"
             - name: DNS_C2_PORT
               value: "53"
+            - name: PROXY_CONTROL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ci-system-auth
+                  key: proxy-control-token
           ports:
             - containerPort: 9000
               name: http
