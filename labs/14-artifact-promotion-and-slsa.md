@@ -36,7 +36,7 @@ Start with a valid Ed25519 DSSE-signed artifact produced by the trusted builder 
 You can exercise the live promotion gate end-to-end via the smoke test (case `[15]`) or call `POST /api/artifacts/promote` directly:
 
 ```bash
-# Example: missing provenance MUST fail closed (approved: false, HTTP 403/422)
+# Example: missing provenance MUST fail closed (approved: false, HTTP 422)
 curl -i -sS -X POST \
   -H "X-Operator-Token: $OP_TOKEN" \
   -H "Content-Type: application/json" \
@@ -45,7 +45,7 @@ curl -i -sS -X POST \
     "artifact_bytes_b64": "ZGVtby1hcnRpZmFjdA==",
     "envelope": null,
     "expected_revision": "abc123",
-    "expected_builder_id": "https://ci-lab.local/builders/release-v1"
+    "expected_builder_id": "https://ci-services.ci-system.svc.cluster.local/builders/payments-builder/v1"
   }' \
   http://localhost:8180/api/artifacts/promote
 ```
@@ -57,11 +57,11 @@ curl -i -sS -X POST \
 | Test Case | HTTP Status | `approved` | Expected Rejection `reasons` |
 | :--- | :---: | :---: | :--- |
 | **Valid signed artifact** | `200` | `true` | `[]` |
-| **Missing provenance** | `403` / `422` | `false` | `["MISSING_PROVENANCE"]` |
-| **Changed artifact bytes** | `403` / `422` | `false` | `["DIGEST_MISMATCH"]` |
-| **Unexpected builder ID** | `403` / `422` | `false` | `["UNEXPECTED_BUILDER"]` |
-| **Wrong git revision** | `403` / `422` | `false` | `["WRONG_REVISION"]` |
-| **Forged / bad signature** | `403` / `422` | `false` | `["INVALID_SIGNATURE"]` |
+| **Missing provenance** | `422` | `false` | `["MISSING_PROVENANCE"]` |
+| **Changed artifact bytes** | `422` | `false` | `["DIGEST_MISMATCH"]` |
+| **Unexpected builder ID** | `422` | `false` | `["UNEXPECTED_BUILDER"]` |
+| **Wrong git revision** | `422` | `false` | `["WRONG_REVISION"]` |
+| **Forged / bad signature** | `422` | `false` | `["INVALID_SIGNATURE"]` |
 
 **Crucial distinction:**
 - **`POST /artifacts/upload` (Lab 07):** Records upload metadata in `artifacts_store` / `receipts_store` with `approved: false` and may emit an alert. Storing a sample **never** promotes it.

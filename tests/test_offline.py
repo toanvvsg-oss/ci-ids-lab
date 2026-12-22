@@ -15,6 +15,8 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+from unittest.mock import patch
+
 import httpx
 
 # Allow running both inside Docker (/app) and from the repository root.
@@ -37,9 +39,11 @@ from common.redaction import (  # noqa: E402
     redact_text,
     redact_url,
 )
+from common import telemetry as telemetry_mod  # noqa: E402
 from common.telemetry import AsyncAlertShipper  # noqa: E402
 from egress_proxy import app as egress_app  # noqa: E402
 from ids_console import app as console_app  # noqa: E402
+from scripts.test_buildkit import evaluate_buildkit_experiment  # noqa: E402
 
 
 class _FakeResponse:
@@ -1063,6 +1067,646 @@ class TestSlsaEd25519Promotion(unittest.TestCase):
         )
         self.assertFalse(bad_sig["approved"])
         self.assertIn("INVALID_SIGNATURE", bad_sig["reasons"])
+
+
+class TestWorkingTreeImports(unittest.TestCase):
+    """Item 1: Verify offline tests import mounted working-tree modules, never site-packages."""
+
+    def test_imports_resolve_from_mounted_working_tree(self) -> None:
+        expected_root = _SERVICES_DIR if _SERVICES_DIR.is_dir() else _REPO_ROOT
+        modules = {
+            "ids_console.app": (console_app, expected_root / "ids_console" / "app.py"),
+            "egress_proxy.app": (egress_app, expected_root / "egress_proxy" / "app.py"),
+            "ci_services.app": (ci_app, expected_root / "ci_services" / "app.py"),
+            "common.telemetry": (telemetry_mod, expected_root / "common" / "telemetry.py"),
+        }
+        in_container = _REPO_ROOT == Path("/app")
+        for mod_name, (mod, expected_path) in modules.items():
+            resolved = Path(mod.__file__).resolve()
+            self.assertNotIn(
+                "site-packages",
+                resolved.parts,
+                f"{mod_name} must not resolve from site-packages: {resolved}",
+            )
+            self.assertEqual(
+                resolved,
+                expected_path.resolve(),
+                f"{mod_name} resolved to {resolved}, expected {expected_path.resolve()}",
+            )
+            if in_container:
+                self.assertTrue(
+                    str(resolved).startswith("/app/"),
+                    f"Expected {mod_name} under /app/ inside container, got {resolved}",
+                )
+
+
+class TestBuildKitSimulationEvaluation(unittest.TestCase):
+    """Item 2: Offline positive & negative controls for Lab 13 evaluate_buildkit_experiment."""
+
+    def _baseline_fixture(self) -> dict[str, Any]:
+        return {
+            "exp_start_iso": "2026-12-22T15:00:00+00:00",
+            "run_a": "buildkit-a-111111",
+            "run_b": "buildkit-b-222222",
+            "worker_pod_name": "buildkit-worker-abc",
+            "worker_pod_uid": "uid-worker-shared",
+            "job_a_result": {"job_state": "Succeeded", "state": "Succeeded", "pod_uid": "uid-runner-a"},
+            "job_b_result": {"job_state": "Succeeded", "state": "Succeeded", "pod_uid": "uid-runner-b"},
+            "ci_receipts_a": [
+                {"run_id": "buildkit-a-111111", "artifact_sha256": "aaa111"}
+            ],
+            "ci_receipts_b": [
+                {"run_id": "buildkit-b-222222", "artifact_sha256": "bbb222"}
+            ],
+            "worker_receipts": [
+                {
+                    "run_id": "buildkit-a-111111",
+                    "worker_pod": "buildkit-worker-abc",
+                    "worker_pod_uid": "uid-worker-shared",
+                    "worker_kind": "python-simulation",
+                    "start_mono": 100.0,
+                    "end_mono": 102.2,
+                    "worker_exit_code": 0,
+                    "artifact_sha256": "aaa111",
+                },
+                {
+                    "run_id": "buildkit-b-222222",
+                    "worker_pod": "buildkit-worker-abc",
+                    "worker_pod_uid": "uid-worker-shared",
+                    "worker_kind": "python-simulation",
+                    "start_mono": 100.5,
+                    "end_mono": 102.7,
+                    "worker_exit_code": 0,
+                    "artifact_sha256": "bbb222",
+                },
+            ],
+            "alerts": [
+                {
+                    "source": "falco",
+                    "rule": "CI BuildKit Worker Execution",
+                    "k8s_ns": "ci-builders",
+                    "k8s_pod": "buildkit-worker-abc",
+                    "pod_uid": "uid-worker-shared",
+                    "received_at": "2026-12-22T15:00:02+00:00",
+                    "output": "BuildKit worker exec cmd=python3 /workspace/run-buildkit-a-111111/step.py",
+                    "output_fields": {
+                        "proc.cmdline": "python3 /workspace/run-buildkit-a-111111/step.py",
+                        "proc.cwd": "/workspace/run-buildkit-a-111111",
+                    },
+                }
+            ],
+        }
+
+    def test_overlapping_buildkit_experiment_passes(self) -> None:
+        fx = self._baseline_fixture()
+        res = evaluate_buildkit_experiment(**fx)
+        self.assertTrue(res["passed"], f"Expected PASS, got failures={res['failures']}")
+        self.assertTrue(res["overlap_confirmed"])
+        self.assertAlmostEqual(res["overlap_ms"], 1700.0, delta=0.5)
+        self.assertEqual(res["matched_alert_run_ids"], ["buildkit-a-111111"])
+
+    def test_negative_control_stale_alert_fails(self) -> None:
+        # 1a: Alert predates exp_start
+        fx_old = self._baseline_fixture()
+        fx_old["alerts"][0]["received_at"] = "2026-12-22T14:59:50+00:00"
+        res_old = evaluate_buildkit_experiment(**fx_old)
+        self.assertFalse(res_old["passed"])
+        self.assertIn("MISSING_FRESH_FALCO_WORKER_EVENT", res_old["failures"])
+
+        # 1b: Alert after exp_start but mismatched run marker from another run
+        fx_other = self._baseline_fixture()
+        fx_other["alerts"][0]["output"] = "cmd=python3 /workspace/run-old-999999/step.py"
+        fx_other["alerts"][0]["output_fields"]["proc.cmdline"] = "python3 /workspace/run-old-999999/step.py"
+        fx_other["alerts"][0]["output_fields"]["proc.cwd"] = "/workspace/run-old-999999"
+        res_other = evaluate_buildkit_experiment(**fx_other)
+        self.assertFalse(res_other["passed"])
+        self.assertIn("MISSING_FRESH_FALCO_WORKER_EVENT", res_other["failures"])
+
+    def test_negative_control_observer_only_event_fails(self) -> None:
+        fx = self._baseline_fixture()
+        fx["alerts"] = [
+            {
+                "source": "falco",
+                "rule": "CI BuildKit Worker Execution",
+                "k8s_ns": "ci-builders",
+                "k8s_pod": "buildkit-worker-abc",
+                "pod_uid": "uid-worker-shared",
+                "received_at": "2026-12-22T15:00:03+00:00",
+                "output": "python3 -c import urllib.request; urllib.request.urlopen('http://127.0.0.1:1234/receipts')",
+                "output_fields": {
+                    "proc.cmdline": "python3 -c import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:1234/receipts').read())",
+                    "proc.cwd": "/",
+                },
+            }
+        ]
+        res = evaluate_buildkit_experiment(**fx)
+        self.assertFalse(res["passed"])
+        self.assertIn("MISSING_FRESH_FALCO_WORKER_EVENT", res["failures"])
+        self.assertEqual(res["observer_alerts_ignored"], 1)
+
+    def test_negative_control_sequential_non_overlapping_fails(self) -> None:
+        fx = self._baseline_fixture()
+        fx["worker_receipts"][0]["start_mono"] = 100.0
+        fx["worker_receipts"][0]["end_mono"] = 102.0
+        fx["worker_receipts"][1]["start_mono"] = 102.0
+        fx["worker_receipts"][1]["end_mono"] = 104.0
+        res = evaluate_buildkit_experiment(**fx)
+        self.assertFalse(res["passed"])
+        self.assertFalse(res["overlap_confirmed"])
+        self.assertTrue(any(f.startswith("NO_MONOTONIC_OVERLAP") for f in res["failures"]))
+
+    def test_negative_control_nonzero_worker_exit_code_fails(self) -> None:
+        fx = self._baseline_fixture()
+        fx["worker_receipts"][1]["worker_exit_code"] = 17
+        res = evaluate_buildkit_experiment(**fx)
+        self.assertFalse(res["passed"])
+        self.assertIn("NONZERO_WORKER_EXIT_CODE_B:17", res["failures"])
+
+
+class TestRunVerdictsAndPositiveControl(unittest.IsolatedAsyncioTestCase):
+    """Item 3: Separate liveness, positive control, and windowed delivery counter deltas."""
+
+    def setUp(self) -> None:
+        console_app.alerts_store.clear()
+        console_app.sensor_health.reset()
+        console_app.ingest_fault_state["status_code"] = None
+        console_app.pod_registry.clear()
+
+    def tearDown(self) -> None:
+        console_app.alerts_store.clear()
+        console_app.sensor_health.reset()
+        console_app.ingest_fault_state["status_code"] = None
+        console_app.pod_registry.clear()
+
+    def test_evaluate_run_verdict_clean_missing_control_and_windowed_deltas(self) -> None:
+        # 1. Normal clean run: positive control observed, 0 security alerts, 0 counter deltas
+        clean = console_app.evaluate_run_verdict(
+            run_id="run-clean",
+            security_alerts_count=0,
+            control_observed=True,
+            start_counters={"egress-proxy": {"failures": 0, "dropped": 0}},
+            end_counters={"egress-proxy": {"failures": 0, "dropped": 0}},
+            fault_active=False,
+        )
+        self.assertEqual(clean["verdict"], "clean")
+        self.assertTrue(clean["positive_control_observed"])
+        self.assertEqual(clean["reasons"], [])
+
+        # 2. Missing positive control (even with 0 alerts and 0 deltas) -> inconclusive
+        no_ctrl = console_app.evaluate_run_verdict(
+            run_id="run-no-ctrl",
+            security_alerts_count=0,
+            control_observed=False,
+            start_counters={"egress-proxy": {"failures": 0, "dropped": 0}},
+            end_counters={"egress-proxy": {"failures": 0, "dropped": 0}},
+            fault_active=False,
+        )
+        self.assertEqual(no_ctrl["verdict"], "inconclusive")
+        self.assertIn("MISSING_FALCO_POSITIVE_CONTROL", no_ctrl["reasons"])
+
+        # 3. 503 outage incrementing failures/drops during run -> inconclusive
+        outage = console_app.evaluate_run_verdict(
+            run_id="run-outage",
+            security_alerts_count=0,
+            control_observed=True,
+            start_counters={"egress-proxy": {"failures": 0, "dropped": 0}},
+            end_counters={"egress-proxy": {"failures": 1, "dropped": 1}},
+            fault_active=False,
+        )
+        self.assertEqual(outage["verdict"], "inconclusive")
+        self.assertIn("SENSOR_DELIVERY_DEGRADATION", outage["reasons"])
+        self.assertEqual(outage["total_failures_delta"], 1)
+        self.assertEqual(outage["total_dropped_delta"], 1)
+
+        # 4. Subsequent healthy run after recovery with nonzero historical drops but delta == 0 -> clean
+        after_recovery = console_app.evaluate_run_verdict(
+            run_id="run-after-recovery",
+            security_alerts_count=0,
+            control_observed=True,
+            start_counters={"egress-proxy": {"failures": 3, "dropped": 2}},
+            end_counters={"egress-proxy": {"failures": 3, "dropped": 2}},
+            fault_active=False,
+        )
+        self.assertEqual(after_recovery["verdict"], "clean")
+        self.assertEqual(after_recovery["total_failures_delta"], 0)
+        self.assertEqual(after_recovery["total_dropped_delta"], 0)
+
+    async def test_api_run_verdict_liveness_vs_positive_control_and_recovery_window(self) -> None:
+        # Responsive /healthz probe marks liveness="up" without positive control -> NEVER clean
+        console_app.sensor_health.record_probe("falco", ok=True)
+        console_app.sensor_health.record_probe(
+            "egress-proxy",
+            ok=True,
+            delivery={"status": "healthy", "sent": 1, "retries": 0, "failures": 0, "dropped": 0, "consecutive_failures": 0},
+        )
+        console_app.sensor_health.record_probe(
+            "ci-services",
+            ok=True,
+            delivery={"status": "healthy", "sent": 1, "retries": 0, "failures": 0, "dropped": 0, "consecutive_failures": 0},
+        )
+
+        op_hdrs = {"X-Operator-Token": console_app.OPERATOR_TOKEN}
+        transport = httpx.ASGITransport(app=console_app.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # Run 1: /healthz responsive, missing positive control -> inconclusive
+            console_app.sensor_health.start_run_observation("run-liveness-only", ingest_fault_status_code=None)
+            v1 = (await client.get("/api/runs/run-liveness-only/verdict", headers=op_hdrs)).json()
+            self.assertEqual(v1["verdict"], "inconclusive")
+            self.assertIn("MISSING_FALCO_POSITIVE_CONTROL", v1["reasons"])
+
+            # Run 2: temporary 503 outage increments failures/drops -> stays inconclusive even after recovery
+            console_app.pod_registry.register_record(
+                pod_name="pod-outage", pod_uid="uid-outage", run_id="run-503", phase="Running"
+            )
+            console_app.sensor_health.start_run_observation("run-503", ingest_fault_status_code=None)
+            # Deliver positive control for run-503 via Falco ingest
+            ctrl_resp = await client.post(
+                "/api/alerts/falco",
+                json={
+                    "rule": "CI Sensor Positive Control",
+                    "priority": "Notice",
+                    "tags": ["ci_ids", "positive_control"],
+                    "output": "CI runner positive control read",
+                    "output_fields": {
+                        "k8s.ns.name": "ci-runners",
+                        "k8s.pod.name": "pod-outage",
+                        "fd.name": "/workspace/.ci-ids-positive-control-run-503",
+                    },
+                },
+                auth=("falco", console_app.SENSOR_FALCO_TOKEN),
+            )
+            self.assertEqual(ctrl_resp.status_code, 200)
+            self.assertTrue(ctrl_resp.json()["is_positive_control"])
+
+            # Positive control must NOT show up as a security alert by default
+            default_alerts = (await client.get("/api/alerts?ci_only=true")).json()["items"]
+            self.assertEqual(len(default_alerts), 0)
+            with_controls = (await client.get("/api/alerts?ci_only=true&include_controls=true")).json()["items"]
+            self.assertEqual(len(with_controls), 1)
+
+            # Inject 503 fault & increment egress-proxy failures/drops during run-503
+            await client.post("/api/test/ingest-fault", json={"status_code": 503}, headers=op_hdrs)
+            console_app.sensor_health.record_heartbeat(
+                "egress-proxy",
+                {"status": "unhealthy", "sent": 1, "retries": 3, "failures": 1, "dropped": 1, "consecutive_failures": 1},
+            )
+            v2_during = (await client.get("/api/runs/run-503/verdict", headers=op_hdrs)).json()
+            self.assertEqual(v2_during["verdict"], "inconclusive")
+            self.assertIn("SENSOR_DELIVERY_DEGRADATION", v2_during["reasons"])
+
+            # Clear 503 fault & recover heartbeat: run-503 MUST NOT retroactively flip to clean!
+            await client.post("/api/test/ingest-fault", json={"status_code": None}, headers=op_hdrs)
+            console_app.sensor_health.record_heartbeat(
+                "egress-proxy",
+                {"status": "healthy", "sent": 2, "retries": 3, "failures": 1, "dropped": 1, "consecutive_failures": 0},
+            )
+            v2_after = (await client.get("/api/runs/run-503/verdict", headers=op_hdrs)).json()
+            self.assertEqual(v2_after["verdict"], "inconclusive")
+            self.assertIn("SENSOR_DELIVERY_DEGRADATION", v2_after["reasons"])
+
+            # Run 3: subsequent independent healthy run with cumulative historical drops (1 -> 1, delta=0) -> clean!
+            console_app.pod_registry.register_record(
+                pod_name="pod-rec", pod_uid="uid-rec", run_id="run-recovered", phase="Running"
+            )
+            console_app.sensor_health.start_run_observation("run-recovered", ingest_fault_status_code=None)
+            ctrl3 = await client.post(
+                "/api/alerts/falco",
+                json={
+                    "rule": "CI Sensor Positive Control",
+                    "priority": "Notice",
+                    "tags": ["ci_ids", "positive_control"],
+                    "output": "CI runner positive control read",
+                    "output_fields": {
+                        "k8s.ns.name": "ci-runners",
+                        "k8s.pod.name": "pod-rec",
+                        "fd.name": "/workspace/.ci-ids-positive-control-run-recovered",
+                    },
+                },
+                auth=("falco", console_app.SENSOR_FALCO_TOKEN),
+            )
+            self.assertEqual(ctrl3.status_code, 200)
+            v3 = (await client.get("/api/runs/run-recovered/verdict", headers=op_hdrs)).json()
+            self.assertEqual(v3["verdict"], "clean")
+            self.assertTrue(v3["positive_control_observed"])
+            self.assertEqual(v3["total_failures_delta"], 0)
+            self.assertEqual(v3["total_dropped_delta"], 0)
+
+
+class TestResponseStateCooldownRetentionAndTimestamps(unittest.IsolatedAsyncioTestCase):
+    """Item 4: list_jobs state separation, retry cooldowns, concurrency, truthful exit timing & bounded retention."""
+
+    def setUp(self) -> None:
+        console_app.quarantine_manager.clear()
+        console_app.pod_registry.clear()
+
+    def tearDown(self) -> None:
+        console_app.quarantine_manager.clear()
+        console_app.pod_registry.clear()
+
+    async def test_list_jobs_pods_unavailable_and_pod_missing_never_guess_quarantined(self) -> None:
+        jobs_path = f"/apis/batch/v1/namespaces/{console_app.RUNNER_NAMESPACE}/jobs"
+        pods_path = f"/api/v1/namespaces/{console_app.RUNNER_NAMESPACE}/pods"
+        sample_jobs = {
+            "items": [
+                {
+                    "metadata": {
+                        "name": "benign-build-abc123",
+                        "uid": "job-uid-1",
+                        "creationTimestamp": "2026-12-22T15:00:00Z",
+                        "labels": {
+                            "ci-scenario": "benign-build",
+                            "ci-run-id": "run-missing-1",
+                            "ci-profile": "hardened",
+                            "ci-stage": "pr",
+                        },
+                    },
+                    "status": {"startTime": "2026-12-22T15:00:01Z"},
+                }
+            ]
+        }
+
+        # Case 1: pods_resp == 500 -> job_state == "PodsUnavailable", response_state is None
+        stub_500 = _StubK8sClient(
+            get_responses={
+                jobs_path: [_FakeResponse(200, sample_jobs)],
+                pods_path: [_FakeResponse(500, {"message": "apiserver unavailable"})],
+            }
+        )
+        with patch.object(console_app, "k8s_client", return_value=stub_500):
+            res_500 = await console_app.list_jobs()
+        item_500 = res_500["items"][0]
+        self.assertEqual(item_500["job_state"], "PodsUnavailable")
+        self.assertEqual(item_500["state"], "PodsUnavailable")
+        self.assertEqual(item_500["pod_phase"], "Unavailable")
+        self.assertIsNone(item_500["response_state"])
+        self.assertNotEqual(item_500["job_state"], "Quarantined")
+
+        # Case 2: absent pod and no quarantine record -> job_state == "PodMissing", response_state is None
+        stub_missing = _StubK8sClient(
+            get_responses={
+                jobs_path: [_FakeResponse(200, sample_jobs)],
+                pods_path: [_FakeResponse(200, {"items": []})],
+            }
+        )
+        with patch.object(console_app, "k8s_client", return_value=stub_missing):
+            res_missing = await console_app.list_jobs()
+        item_missing = res_missing["items"][0]
+        self.assertEqual(item_missing["job_state"], "PodMissing")
+        self.assertEqual(item_missing["state"], "PodMissing")
+        self.assertEqual(item_missing["pod_phase"], "Missing")
+        self.assertIsNone(item_missing["response_state"])
+
+    async def test_quarantine_retry_exhausted_cooldown_reconcile_and_concurrent_duplicates(self) -> None:
+        mono = [100.0]
+        pod_path = "/api/v1/namespaces/ci-runners/pods/pod-cool"
+        running_pod = {
+            "metadata": {"name": "pod-cool", "uid": "uid-cool"},
+            "status": {"phase": "Running"},
+            "spec": {"containers": [{"name": "runner", "image": "ci-ids-lab:dev"}]},
+        }
+        # First call exhausts 1 initial + 2 retries = 3 deletes (all 503); next call after cooldown succeeds (202)
+        stub = _StubK8sClient(
+            get_responses={
+                pod_path: [_FakeResponse(200, running_pod)],
+                f"{pod_path}/log": [_FakeResponse(200, text="stdout")],
+            },
+            delete_responses=[
+                _FakeResponse(503, {"message": "transient"}),
+                _FakeResponse(503, {"message": "transient"}),
+                _FakeResponse(503, {"message": "transient"}),
+                _FakeResponse(202, {"status": {"phase": "Running"}}),
+            ],
+        )
+        reg = console_app.PodRegistry(clock=lambda: 1000.0 + mono[0])
+
+        async def _no_sleep(_: float) -> None:
+            return None
+
+        mgr = console_app.QuarantineManager(
+            k8s_client_factory=lambda: stub,
+            pod_registry=reg,
+            clock=lambda: mono[0],
+            sleep_fn=_no_sleep,
+            max_retries=2,
+            backoff_delays=(0.0, 0.0),
+            retry_cooldown_seconds=30.0,
+        )
+
+        # Exhaust retries -> retry_exhausted
+        ev1 = await mgr.quarantine_pod(
+            pod_name="pod-cool",
+            pod_uid="uid-cool",
+            trigger_rule="CI Direct Outbound Proxy Bypass",
+            received_mono=99.9,
+        )
+        self.assertEqual(ev1["state"], "retry_exhausted")
+        self.assertEqual(len(stub.delete_calls), 3)
+
+        # Before cooldown elapses (10s < 30s) -> duplicate suppressed, zero new deletes
+        mono[0] = 110.0
+        ev2 = await mgr.quarantine_pod(
+            pod_name="pod-cool",
+            pod_uid="uid-cool",
+            trigger_rule="CI Direct Outbound Proxy Bypass",
+            received_mono=109.9,
+        )
+        self.assertIs(ev2, ev1)
+        self.assertEqual(len(stub.delete_calls), 3)
+
+        # After cooldown elapses (35s >= 30s) -> reconciles via GET, retries DELETE, succeeds!
+        mono[0] = 135.0
+        gets_before = len(stub.get_calls)
+        ev3 = await mgr.quarantine_pod(
+            pod_name="pod-cool",
+            pod_uid="uid-cool",
+            trigger_rule="CI Direct Outbound Proxy Bypass",
+            received_mono=134.9,
+        )
+        self.assertEqual(ev3["state"], "delete_accepted")
+        self.assertEqual(len(stub.delete_calls), 4)
+        self.assertGreater(len(stub.get_calls), gets_before)
+
+        # Concurrent duplicate alerts for a fresh pod -> at most 1 delete
+        gate = asyncio.Event()
+        release = asyncio.Event()
+
+        class _SlowDeleteClient(_StubK8sClient):
+            async def request(self, method: str, path: str, **kwargs: Any) -> _FakeResponse:
+                if method.upper() == "DELETE":
+                    gate.set()
+                    await release.wait()
+                return await super().request(method, path, **kwargs)
+
+        slow_stub = _SlowDeleteClient(
+            delete_responses=[_FakeResponse(202, {"status": {"phase": "Running"}})]
+        )
+        mgr_conc = console_app.QuarantineManager(
+            k8s_client_factory=lambda: slow_stub,
+            pod_registry=reg,
+            clock=lambda: mono[0],
+            sleep_fn=_no_sleep,
+        )
+        t1 = asyncio.create_task(
+            mgr_conc.quarantine_pod(
+                pod_name="pod-conc",
+                pod_uid="uid-conc",
+                trigger_rule="Rule A",
+                received_mono=135.0,
+            )
+        )
+        await gate.wait()
+        t2 = asyncio.create_task(
+            mgr_conc.quarantine_pod(
+                pod_name="pod-conc",
+                pod_uid="uid-conc",
+                trigger_rule="Rule B",
+                received_mono=135.01,
+            )
+        )
+        release.set()
+        r1, r2 = await asyncio.gather(t1, t2)
+        self.assertEqual(len(slow_stub.delete_calls), 1)
+        self.assertIs(r1, r2)
+
+    async def test_missing_finished_at_truthful_timestamps_and_ignores_sidecar(self) -> None:
+        mono = [200.0]
+        stub = _StubK8sClient(
+            delete_responses=[_FakeResponse(202, {"status": {"phase": "Running"}})]
+        )
+        reg = console_app.PodRegistry(clock=lambda: 2000.0 + mono[0])
+
+        async def _no_sleep(_: float) -> None:
+            return None
+
+        mgr = console_app.QuarantineManager(
+            k8s_client_factory=lambda: stub,
+            pod_registry=reg,
+            clock=lambda: mono[0],
+            utc_clock=lambda: "2026-12-22T15:10:00+00:00",
+            sleep_fn=_no_sleep,
+        )
+        reg.register_record(pod_name="pod-ts", pod_uid="uid-ts", phase="Running")
+
+        ev = await mgr.quarantine_pod(
+            pod_name="pod-ts",
+            pod_uid="uid-ts",
+            trigger_rule="CI Direct Outbound Proxy Bypass",
+            received_mono=199.9,
+        )
+        self.assertEqual(ev["state"], "delete_accepted")
+
+        # Sidecar terminated status MUST be ignored while runner is still running
+        mono[0] = 200.1
+        reg.upsert_pod(
+            {
+                "metadata": {"name": "pod-ts", "uid": "uid-ts", "namespace": "ci-runners"},
+                "status": {
+                    "phase": "Running",
+                    "containerStatuses": [
+                        {
+                            "name": "metrics-sidecar",
+                            "state": {"terminated": {"exitCode": 0, "finishedAt": "2026-12-22T15:09:59Z"}},
+                        },
+                        {"name": "runner", "state": {"running": {"startedAt": "2026-12-22T15:09:00Z"}}},
+                    ],
+                },
+            },
+            event_type="MODIFIED",
+        )
+        self.assertEqual(ev["state"], "delete_accepted")
+        self.assertIsNone(ev["runtime_finished_at"])
+        self.assertIsNone(ev["observed_terminated_ts"])
+
+        # Runner terminated with MISSING finishedAt -> runtime_finished_at MUST stay None (never console wall time!)
+        mono[0] = 200.35
+        reg.upsert_pod(
+            {
+                "metadata": {"name": "pod-ts", "uid": "uid-ts", "namespace": "ci-runners"},
+                "status": {
+                    "phase": "Failed",
+                    "containerStatuses": [
+                        {
+                            "name": "runner",
+                            "state": {"terminated": {"exitCode": 137}},
+                        }
+                    ],
+                },
+            },
+            event_type="MODIFIED",
+        )
+        self.assertEqual(ev["state"], "terminated")
+        self.assertIsNone(ev["runtime_finished_at"])
+        self.assertIsNone(ev["runtime_exit_ts"])
+        self.assertEqual(ev["observed_terminated_ts"], "2026-12-22T15:10:00+00:00")
+        self.assertAlmostEqual(ev["observation_latency_ms"], 450.0, delta=1.0)
+
+    async def test_bounded_retention_evicts_oldest_completed_without_evicting_in_flight(self) -> None:
+        mono = [300.0]
+        reg = console_app.PodRegistry(clock=lambda: 3000.0 + mono[0])
+
+        async def _no_sleep(_: float) -> None:
+            return None
+
+        in_flight_started = asyncio.Event()
+        in_flight_release = asyncio.Event()
+
+        class _SelectiveSlowClient(_StubK8sClient):
+            async def request(self, method: str, path: str, **kwargs: Any) -> _FakeResponse:
+                if method.upper() == "DELETE" and path.endswith("/pod-inflight"):
+                    in_flight_started.set()
+                    await in_flight_release.wait()
+                return await super().request(method, path, **kwargs)
+
+        stub = _SelectiveSlowClient(
+            delete_responses=[_FakeResponse(202, {"status": {"phase": "Running"}})]
+        )
+        mgr = console_app.QuarantineManager(
+            k8s_client_factory=lambda: stub,
+            pod_registry=reg,
+            clock=lambda: mono[0],
+            sleep_fn=_no_sleep,
+            max_retained=3,
+        )
+
+        # Start an active in_flight UID first (oldest entry in events_by_uid!)
+        inflight_task = asyncio.create_task(
+            mgr.quarantine_pod(
+                pod_name="pod-inflight",
+                pod_uid="uid-inflight",
+                trigger_rule="Test",
+                received_mono=300.0,
+            )
+        )
+        await in_flight_started.wait()
+        self.assertIn("uid-inflight", mgr.in_flight_uids)
+
+        # Complete 3 more UIDs (total 4 > max_retained=3) -> must evict oldest COMPLETED ("uid-c1"), NOT "uid-inflight"
+        for idx in (1, 2, 3):
+            mono[0] += 1.0
+            await mgr.quarantine_pod(
+                pod_name=f"pod-c{idx}",
+                pod_uid=f"uid-c{idx}",
+                trigger_rule="Test",
+                received_mono=mono[0] - 0.1,
+            )
+
+        self.assertIn("uid-inflight", mgr.in_flight_uids)
+        self.assertIn("uid-inflight", mgr.events_by_uid)
+        self.assertIn("uid-inflight", mgr.forensic_snapshots)
+        self.assertNotIn("uid-c1", mgr.events_by_uid)
+        self.assertNotIn("uid-c1", mgr.completed_outcomes)
+        self.assertNotIn("uid-c1", mgr.forensic_snapshots)
+        self.assertEqual(len(mgr.events_by_uid), 3)
+        self.assertEqual(len(mgr.forensic_snapshots), 3)
+        self.assertEqual(len(mgr.events), 3)
+
+        # Release the in-flight task cleanly
+        in_flight_release.set()
+        ev_inf = await inflight_task
+        self.assertEqual(ev_inf["state"], "delete_accepted")
+        self.assertNotIn("uid-inflight", mgr.in_flight_uids)
+        self.assertLessEqual(len(mgr.events_by_uid), 3)
+        self.assertLessEqual(len(mgr.forensic_snapshots), 3)
 
 
 if __name__ == "__main__":

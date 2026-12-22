@@ -46,6 +46,7 @@ class DeliveryTracker:
         self.last_error: str | None = None
         self._last_delivery_had_retries: bool = False
         self._last_drop_epoch: float | None = None
+        self._unrecovered_drop: bool = False
 
     def record_retry(
         self, status_code: int | None = None, error: str | None = None
@@ -75,6 +76,7 @@ class DeliveryTracker:
         self.last_status_code = status_code
         self.last_error = None
         self._last_delivery_had_retries = had_retries
+        self._unrecovered_drop = False
 
     def record_failure(
         self, status_code: int | None = None, error: str | None = None
@@ -90,19 +92,14 @@ class DeliveryTracker:
         now = self.clock()
         self.dropped += 1
         self._last_drop_epoch = now
+        self._unrecovered_drop = True
         self.last_error = "Delivery queue full; alert dropped"
 
     def compute_status(self, in_queue: int = 0) -> str:
         now = self.clock()
         if self.consecutive_failures >= 2:
             return "unhealthy"
-        if self.dropped > 0 and (
-            self._last_success_epoch is None
-            or (
-                self._last_drop_epoch is not None
-                and self._last_drop_epoch >= self._last_success_epoch
-            )
-        ):
+        if self._unrecovered_drop:
             return "unhealthy"
         if self.consecutive_failures >= 1:
             return "degraded"

@@ -328,6 +328,7 @@
     <span class="sensor-chip" id="chip-falco"><span class="dot dot-unknown"></span><span>Falco: loading</span></span>
     <span class="sensor-chip" id="chip-egress-proxy"><span class="dot dot-unknown"></span><span>Egress Proxy: loading</span></span>
     <span class="sensor-chip" id="chip-ci-services"><span class="dot dot-unknown"></span><span>CI Services: loading</span></span>
+    <span class="sensor-chip" id="chip-positive-control"><span class="dot dot-unknown"></span><span>Positive Control: none</span></span>
     <span id="overall-health-badge" class="badge b-muted">unknown</span>
   </section>
 
@@ -552,8 +553,21 @@
     function quarantineStateClass(state) {
       const s = String(state || "").toLowerCase();
       if (s === "terminated") return "b-ok";
-      if (s === "delete_accepted" || s === "delete_accepted_exit_unconfirmed" || s === "retryable_error") return "b-warning";
+      if (
+        s === "delete_accepted" ||
+        s === "delete_accepted_exit_unconfirmed" ||
+        s === "retryable_error" ||
+        s === "retry_exhausted"
+      ) return "b-warning";
       if (s === "terminal_error") return "b-critical";
+      return "b-egress";
+    }
+
+    function jobStateClass(state) {
+      const s = String(state || "");
+      if (s === "Succeeded") return "b-ok";
+      if (s === "Failed") return "b-critical";
+      if (s === "PodsUnavailable" || s === "PodMissing") return "b-warning";
       return "b-egress";
     }
 
@@ -593,12 +607,25 @@
       for (const info of labels) {
         const chip = document.getElementById(info.elId);
         const s = sensorsMap[info.key] || {};
-        const status = s.status || "unknown";
-        const failures = Number(s.failures ?? 0);
-        const drops = Number(s.dropped ?? s.drops ?? 0);
-        if (status !== "healthy" || failures > 0 || drops > 0) anyProblem = true;
+        const liveness = s.liveness || "unknown";
+        const delivery = s.delivery || {};
+        const status = delivery.status || s.status || "unknown";
+        const failures = Number(delivery.failures ?? s.failures ?? 0);
+        const drops = Number(delivery.dropped ?? s.dropped ?? s.drops ?? 0);
+        if (status !== "healthy" || liveness === "down") anyProblem = true;
         const extra = (failures > 0 || drops > 0) ? ` fail:${failures} drop:${drops}` : (s.stale ? " stale" : "");
-        chip.innerHTML = `<span class="dot ${sensorDotClass(status)}"></span><span>${esc(info.label)}: ${esc(status)}${esc(extra)}</span>`;
+        chip.innerHTML = `<span class="dot ${sensorDotClass(status)}"></span><span>${esc(info.label)}: live=${esc(liveness)} deliv=${esc(status)}${esc(extra)}</span>`;
+      }
+
+      const pc = data?.positive_control || {};
+      const pcCount = Number(pc.observed_count ?? 0);
+      const pcChip = document.getElementById("chip-positive-control");
+      if (pcChip) {
+        const pcStatus = pcCount > 0 ? "healthy" : "degraded";
+        const pcText = pcCount > 0
+          ? `Positive Control: observed (${pcCount}${pc.last_control_run_id ? `, last=${pc.last_control_run_id}` : ""})`
+          : "Positive Control: none observed";
+        pcChip.innerHTML = `<span class="dot ${sensorDotClass(pcStatus)}"></span><span>${esc(pcText)}</span>`;
       }
 
       const overall = data?.overall || (anyProblem ? "degraded" : "healthy");
@@ -762,9 +789,14 @@
             const delMs = (ev.delete_accepted_ms !== null && ev.delete_accepted_ms !== undefined)
               ? `${esc(ev.delete_accepted_ms)} ms`
               : "n/a";
-            const exitConfirmed = (ev.runtime_exit_ms !== null && ev.runtime_exit_ms !== undefined);
-            const exitMs = exitConfirmed ? `${esc(ev.runtime_exit_ms)} ms` : "unknown";
-            const noteText = ev.clock_skew_note || (!exitConfirmed ? "API accept does not confirm container exit." : "");
+            const finishedAt = ev.runtime_finished_at || null;
+            const observedTs = ev.observed_terminated_ts || null;
+            const obsLatency = (ev.observation_latency_ms !== null && ev.observation_latency_ms !== undefined)
+              ? ev.observation_latency_ms
+              : ev.runtime_exit_ms;
+            const obsConfirmed = (obsLatency !== null && obsLatency !== undefined);
+            const obsMsText = obsConfirmed ? `${esc(obsLatency)} ms` : "unknown";
+            const noteText = ev.clock_skew_note || (!obsConfirmed ? "API accept does not confirm container exit." : "");
             return `
               <div class="list-item">
                 <div class="alert-top">
@@ -780,8 +812,16 @@
                     <span class="timing-val">${delMs}</span>
                   </div>
                   <div>
-                    <span class="timing-label">runtime_exit_ms</span>
-                    <span class="timing-val ${exitConfirmed ? "" : "timing-unknown"}">${exitMs}</span>
+                    <span class="timing-label">runtime_finished_at</span>
+                    <span class="timing-val ${finishedAt ? "" : "timing-unknown"}">${finishedAt ? esc(finishedAt) : "unknown"}</span>
+                  </div>
+                  <div>
+                    <span class="timing-label">observed_terminated_ts</span>
+                    <span class="timing-val ${observedTs ? "" : "timing-unknown"}">${observedTs ? esc(observedTs) : "unknown"}</span>
+                  </div>
+                  <div>
+                    <span class="timing-label">observation_latency_ms (receive->watch)</span>
+                    <span class="timing-val ${obsConfirmed ? "" : "timing-unknown"}">${obsMsText}</span>
                   </div>
                 </div>
                 <div class="meta">pod=${esc(ev.pod_name)} &middot; uid=${esc(shortUid(ev.pod_uid))} &middot; run=${esc(ev.run_id || "n/a")}</div>
@@ -827,20 +867,28 @@
 
       if (jobs && !jobs.__unauthorized) {
         document.getElementById("jobs-list").innerHTML = (jobs.items || []).length
-          ? jobs.items.slice(0, 12).map(j => `
+          ? jobs.items.slice(0, 12).map(j => {
+            const jobState = j.job_state || j.state || "Unknown";
+            const respState = j.response_state || null;
+            const podLabel = j.pod_name || (j.pod_phase === "Unavailable" ? "unavailable" : "missing");
+            return `
             <div class="list-item">
               <div class="alert-top">
                 <strong>${esc(j.job_name)}</strong>
-                <span class="badge ${j.state === 'Succeeded' ? 'b-ok' : (j.state === 'Quarantined' || j.state === 'Failed' ? 'b-critical' : 'b-warning')}">${esc(j.state)}</span>
+                <div class="badge-row">
+                  <span class="badge ${jobStateClass(jobState)}">${esc(jobState)}</span>
+                  ${respState ? `<span class="badge ${quarantineStateClass(respState)}">response: ${esc(respState)}</span>` : ""}
+                </div>
               </div>
               <div class="meta">run=${esc(j.run_id || "n/a")} &middot; role=${esc(j.role || "n/a")} &middot; profile=${esc(j.profile || (j.hardened ? "hardened" : "legacy"))} &middot; stage=${esc(j.stage || "pr")}</div>
-              <div class="meta">pod=${esc(j.pod_name || "gone")} (${esc(j.pod_phase)}) &middot; uid=${esc(shortUid(j.pod_uid))}</div>
+              <div class="meta">pod=${esc(podLabel)} (${esc(j.pod_phase)}) &middot; uid=${esc(shortUid(j.pod_uid))}${j.response_trigger_rule ? ` &middot; trigger="${esc(j.response_trigger_rule)}"` : ""}</div>
               <details ontoggle="if(this.open) showJobLogs('${esc(j.job_name)}')">
                 <summary>Pod stdout</summary>
                 <pre id="job-log-${esc(j.job_name)}">Expand to load...</pre>
               </details>
             </div>
-          `).join("")
+          `;
+          }).join("")
           : `<div class="meta">No CI jobs run yet.</div>`;
       }
 

@@ -1090,16 +1090,16 @@
           <div class="lesson-block">
             <span class="lesson-kicker">Prediction</span>
             <ul class="prediction-list">
-              <li><strong>A.</strong> The pod was already dead at 14.6 ms, so the receiver must have logged a different pod.</li>
-              <li><strong>B.</strong> <code>14.6 ms</code> measures only how long Kubernetes took to accept the <code>DELETE</code> request after the alert reached the console—not the sensor delay before arrival, and not when the container actually exited.</li>
+              <li><strong>A.</strong> <code>14.6 ms</code> measures only how long Kubernetes took to accept the <code>DELETE</code> request after the alert reached the console—not the sensor delay before arrival, and not when the container actually exited.</li>
+              <li><strong>B.</strong> The pod was already dead at 14.6 ms, so the receiver must have logged a different pod.</li>
               <li><strong>C.</strong> Setting <code>gracePeriodSeconds=0</code> makes Kubernetes wait for containerd to send <code>SIGKILL</code> before returning HTTP <code>200</code>.</li>
               <li><strong>D.</strong> <code>runtime_exit_ms: null</code> means the pod died instantly in under 1 ms.</li>
             </ul>
             <details class="sub-disclosure">
               <summary><span>Reveal answer</span><span class="sub-chev">›</span></summary>
               <div class="sub-body">
-                <p><strong>Best answer: B.</strong> <code>delete_accepted_ms</code> starts when <code>ids-console</code> receives the webhook and stops when the Kubernetes API server returns <code>200</code>/<code>202</code>. Neither the pre-arrival sensor pipeline nor the post-delete kubelet teardown is inside that 14.6 ms.</p>
-                <p><strong>Why A and C are tempting:</strong> A low millisecond number looks like end-to-end containment speed, and <code>gracePeriodSeconds=0</code> sounds immediate. In reality, Kubernetes pod deletion is asynchronous: the API server updates etcd and returns before kubelet and containerd finish stopping the process.</p>
+                <p><strong>Best answer: A.</strong> <code>delete_accepted_ms</code> starts when <code>ids-console</code> receives the webhook and stops when the Kubernetes API server returns <code>200</code>/<code>202</code>. Neither the pre-arrival sensor pipeline nor the post-delete kubelet teardown is inside that 14.6 ms.</p>
+                <p><strong>Why B and C are tempting:</strong> A low millisecond number looks like end-to-end containment speed, and <code>gracePeriodSeconds=0</code> sounds immediate. In reality, Kubernetes pod deletion is asynchronous: the API server updates etcd and returns before kubelet and containerd finish stopping the process.</p>
               </div>
             </details>
           </div>
@@ -1116,7 +1116,7 @@
             </div>
             <p>Two separate clocks are in play here, and mixing them causes bogus metrics. A <strong>wall clock</strong> (<code>CLOCK_REALTIME</code>, like UTC timestamps in ISO-8601) can jump backward or forward during NTP sync and can differ by tens of milliseconds between a worker node and the console pod. A <strong>monotonic clock</strong> (<code>time.monotonic()</code>) only moves forward at a steady tick on one host, making it trustworthy for measuring elapsed intervals inside <code>ids-console</code>—like <code>delete_accepted_ms</code> and <code>runtime_exit_ms</code>—but meaningless to subtract directly from a remote node’s wall-clock <code>event_ts</code>.</p>
             <p>Notice what <code>14.6 ms</code> leaves completely unknown. First, it excludes the entire delay from the syscall on the node until the HTTP alert landed in <code>ids-console</code>. A 5 ms script can finish and transmit data long before <code>received_mono</code> even starts. Second, HTTP <code>200</code>/<code>202</code> from <code>DELETE</code> only proves the API server accepted the deletion request for that exact <code>pod_uid</code>. Until a Kubernetes Watch event reports <code>containerStatuses[].state.terminated</code> or pod phase <code>Succeeded</code>/<code>Failed</code>, <code>ids-console</code> leaves <code>runtime_exit_ms</code> as <code>null</code> rather than guessing.</p>
-            <p>Even if the API removes the Pod object (<code>DELETED</code> Watch event) without ever delivering a <code>terminated</code> status, <code>QuarantineManager</code> records <code>delete_accepted_exit_unconfirmed</code> with <code>runtime_exit_ms: null</code>. Similarly, receiving HTTP <code>404</code> on a retry only proves the Pod object is gone—not whether quarantine killed it mid-action or it exited naturally ten seconds earlier. To know whether damage happened before exit, you must inspect receiver-side receipts, not just API delete latency.</p>
+            <p>Even if the API removes the Pod object (<code>DELETED</code> Watch event) without ever delivering a <code>terminated</code> status, <code>QuarantineManager</code> records <code>delete_accepted_exit_unconfirmed</code> with <code>runtime_finished_at: null</code> and <code>observation_latency_ms: null</code> (never fabricating console wall time). In v4.1, <code>list_jobs()</code> also separates <code>job_state</code> (including <code>PodMissing</code> / <code>PodsUnavailable</code>) from <code>response_state</code> (including <code>retry_exhausted</code> with cooldown retries). Similarly, receiving HTTP <code>404</code> on a retry only proves the Pod object is gone—not whether quarantine killed it mid-action or it exited naturally ten seconds earlier. To know whether damage happened before exit, inspect receiver-side receipts, not just API delete latency.</p>
             <details class="sub-disclosure">
               <summary><span>Optional depth: why DELETE sends preconditions.uid</span><span class="sub-chev">›</span></summary>
               <div class="sub-body">
@@ -1198,14 +1198,14 @@
             <span class="lesson-kicker">Prediction</span>
             <ul class="prediction-list">
               <li><strong>A.</strong> <code>kubectl apply</code> failed silently because YAML syntax errors turn policies into audit-only mode.</li>
-              <li><strong>B.</strong> Insufficient evidence from <code>kubectl apply</code> alone—<code>kube-apiserver</code> only stores desired state; enforcement depends on the cluster’s CNI, non-overlapping policy selectors, and timing of pod-IP programming.</li>
+              <li><strong>B.</strong> The pod bypassed the policy because HTTP uses TCP, and NetworkPolicy only filters UDP.</li>
               <li><strong>C.</strong> Kubernetes <code>NetworkPolicy</code> only filters ingress traffic and ignores egress rules.</li>
-              <li><strong>D.</strong> The pod bypassed the policy because HTTP uses TCP, and NetworkPolicy only filters UDP.</li>
+              <li><strong>D.</strong> Insufficient evidence from <code>kubectl apply</code> alone—<code>kube-apiserver</code> only stores desired state; enforcement depends on the cluster’s CNI, non-overlapping policy selectors, and timing of pod-IP programming.</li>
             </ul>
             <details class="sub-disclosure">
               <summary><span>Reveal answer</span><span class="sub-chev">›</span></summary>
               <div class="sub-body">
-                <p><strong>Best answer: B.</strong> <code>kubectl apply</code> succeeding only proves the API server accepted and stored the YAML in <code>etcd</code>. Actual packet filtering happens later inside each node’s <strong>CNI</strong> (Container Network Interface) plugin—if that CNI implements NetworkPolicy at all, if no second policy widens access, and once the new pod’s IP is programmed.</p>
+                <p><strong>Best answer: D.</strong> <code>kubectl apply</code> succeeding only proves the API server accepted and stored the YAML in <code>etcd</code>. Actual packet filtering happens later inside each node’s <strong>CNI</strong> (Container Network Interface) plugin—if that CNI implements NetworkPolicy at all, if no second policy widens access, and once the new pod’s IP is programmed.</p>
                 <p><strong>Why A is tempting:</strong> People treat <code>kubectl apply</code> like running a firewall command. In Kubernetes, the API server is a declarative config store; it happily stores valid <code>NetworkPolicy</code> objects even on a cluster whose CNI ignores them completely.</p>
               </div>
             </details>
@@ -1316,15 +1316,15 @@
             <span class="lesson-kicker">Prediction</span>
             <ul class="prediction-list">
               <li><strong>A.</strong> Yes — GKE Sandbox blocks all reads under <code>/secrets/</code> by default.</li>
-              <li><strong>B.</strong> No — gVisor’s userspace kernel (Sentry) intercepted the container’s <code>openat</code> syscall before it reached the host Linux kernel, so host-kernel Falco <code>modern_ebpf</code> never saw it as a container syscall.</li>
+              <li><strong>B.</strong> Insufficient evidence — zero Falco alerts alone do not prove whether the file open succeeded or failed without an independent application result, and gVisor’s Sentry intercepts container syscalls before host-kernel eBPF.</li>
               <li><strong>C.</strong> Falco only monitors <code>ci-runners</code> on <code>kind</code>, never on GKE nodes.</li>
-              <li><strong>D.</strong> The pod must have used <code>read()</code> without calling <code>openat()</code>.</li>
+              <li><strong>D.</strong> No — the pod must have used <code>read()</code> without calling <code>openat()</code>.</li>
             </ul>
             <details class="sub-disclosure">
               <summary><span>Reveal answer</span><span class="sub-chev">›</span></summary>
               <div class="sub-body">
-                <p><strong>Best answer: B.</strong> The file open worked normally inside the sandbox, but the syscall boundary moved. gVisor’s userspace kernel handled the container’s <code>openat</code> instead of passing it straight into the host Linux kernel where <code>modern_ebpf</code> listens.</p>
-                <p><strong>Why A is tempting:</strong> Both gVisor and Falco are security controls, and Falco’s <code>/healthz</code> is green. It is easy to assume “green DaemonSet + zero alerts = covered,” when in fact stronger isolation changed what the host sensor can observe.</p>
+                <p><strong>Best answer: B (Insufficient evidence).</strong> Zero Falco alerts tell you nothing about whether the open succeeded or failed—you need the app’s own return code or log result for that. Architecturally, gVisor’s userspace kernel (Sentry) intercepts container syscalls before they hit the host Linux kernel where <code>modern_ebpf</code> listens, creating an expected host-sensor blind spot.</p>
+                <p><strong>Why A and D are tempting:</strong> Green <code>/healthz</code> plus zero alerts feels like “blocked,” and syscall rules feel mysterious. Never treat silent host telemetry as proof of blocking across a runtime sandbox boundary.</p>
               </div>
             </details>
           </div>
@@ -1339,7 +1339,7 @@
             </div>
             <p>Under <strong>GKE Sandbox</strong>, pods run with <code>runsc</code> (gVisor). Instead of letting untrusted workloads call the host kernel directly, gVisor inserts a userspace application kernel called the <strong>Sentry</strong>. The Sentry intercepts the container’s syscalls (using platforms like <code>systrap</code> or <code>kvm</code>) and implements Linux behavior itself in Go. For files backed by host volumes, the Sentry does not open them directly; it sends a request over a LISAFS/9P channel to a separate filesystem proxy process called the <strong>Gofer</strong>.</p>
             <p>From the host Linux kernel’s point of view, your Node.js process’s internal <code>openat</code> never occurred as a direct container syscall. Host-kernel eBPF probes see only the restricted set of host syscalls made by the Sentry and Gofer—such as <code>futex</code>, <code>mmap</code>, or Gofer-side opens—with internal container process lineage (<code>proc.name</code>, <code>proc.cmdline</code>) missing or distorted. Syscalls handled entirely inside Sentry memory, like virtual <code>/proc</code> reads or in-memory execution, may never produce a matching host syscall at all.</p>
-            <p>This is a classic engineering trade-off: gVisor shrinks kernel-escape attack surface, while blinding default host-kernel eBPF rules. Checking coverage requires two deliberate steps: first, verify whether your cluster supports and enables gVisor’s <strong>Sentry trace stream</strong> (a separate <code>runsc</code> pod-init / Falco gVisor integration, not <code>modern_ebpf</code>); second, run a benign canary inside a real <code>runtimeClassName: gvisor</code> staging pod and confirm which rules still fire. Never assume host-kernel coverage transfers across runtimes.</p>
+            <p>This is a classic engineering trade-off: gVisor shrinks kernel-escape attack surface, while blinding default host-kernel eBPF rules. <strong>Important version note:</strong> Falco <strong>removed its built-in gVisor engine in 0.44</strong>, and this lab pins <strong><code>falcosecurity/falco:0.45.2</code></strong> (verified with no <code>--gvisor-config</code> or gVisor engine flag). Do not rely on obsolete built-in Falco gVisor engine setup guides—instead, validate runtime visibility inside a real <code>runtimeClassName: gvisor</code> staging pod (recording both the application result and any network/egress/control-plane telemetry) before trusting any rule across runtimes. <em>No live GKE gVisor run is claimed in this local <code>kind</code> lab.</em></p>
             <details class="sub-disclosure">
               <summary><span>Optional depth: what still works around a gVisor pod</span><span class="sub-chev">›</span></summary>
               <div class="sub-body">
@@ -1373,7 +1373,7 @@
             <details class="sub-disclosure">
               <summary><span>Model spoken answer</span><span class="sub-chev">›</span></summary>
               <div class="sub-body">
-                <p>“With standard <code>runc</code> containers, syscalls hit the host Linux kernel directly, where Falco’s <code>modern_ebpf</code> sees them. Under GKE Sandbox, gVisor’s userspace Sentry intercepts container syscalls before they reach the host kernel, and Gofer handles host file I/O. So host eBPF mostly sees Sentry and Gofer, not container syscalls—you have to test a benign probe inside a gVisor pod or integrate Sentry tracing before trusting those rules.”</p>
+                <p>“With standard <code>runc</code> containers, syscalls hit the host Linux kernel directly, where Falco’s <code>modern_ebpf</code> sees them. Under GKE Sandbox, gVisor’s userspace Sentry intercepts container syscalls before they reach the host kernel, and Gofer handles host file I/O. Zero alerts alone don’t prove whether the open succeeded or failed—you need an independent app result—and Falco 0.44+ removed its built-in gVisor engine (this lab pins <code>0.45.2</code>). Always test coverage inside a real gVisor staging pod.”</p>
               </div>
             </details>
             <p><em>Optional laptop check later:</em> Check <code>kubectl get pod &lt;pod&gt; -o jsonpath='{.spec.runtimeClassName}'</code> on a staging GKE workload to confirm whether it actually runs on <code>gvisor</code> or default <code>runc</code>.</p>
@@ -1384,7 +1384,7 @@
             <ul class="source-list">
               <li><a href="https://cloud.google.com/kubernetes-engine/docs/concepts/sandbox-pods" target="_blank" rel="noopener">GKE Sandbox (gVisor) Overview</a> — documents <code>runtimeClassName: gvisor</code> and node pool requirements.</li>
               <li><a href="https://gvisor.dev/docs/architecture_guide/intro/" target="_blank" rel="noopener">gVisor Architecture Guide (Sentry &amp; Gofer)</a> — explains userspace syscall interception (<code>systrap</code>/<code>kvm</code>) and filesystem proxy boundary.</li>
-              <li><a href="https://falco.org/docs/concepts/event-sources/gvisor/" target="_blank" rel="noopener">Falco gVisor Event Source</a> &amp; <a href="https://docs.aws.amazon.com/guardduty/latest/ug/runtime-monitoring.html" target="_blank" rel="noopener">AWS GuardDuty Runtime Monitoring</a> — version-sensitive: Falco’s gVisor engine requires explicit <code>runsc</code> trace configuration separate from <code>modern_ebpf</code>; check GKE/AWS docs for current platform support.</li>
+              <li><a href="https://falco.org/docs/concepts/event-sources/" target="_blank" rel="noopener">Falco Event Sources</a> &amp; <a href="https://docs.aws.amazon.com/guardduty/latest/ug/runtime-monitoring.html" target="_blank" rel="noopener">AWS GuardDuty Runtime Monitoring</a> — version-sensitive: Falco removed its built-in gVisor engine in <code>0.44</code> (lab pins <code>falcosecurity/falco:0.45.2</code> with no <code>--gvisor-config</code> flag); check current GKE/AWS docs for platform support.</li>
             </ul>
           </div>
 
@@ -1419,15 +1419,15 @@
           <div class="lesson-block">
             <span class="lesson-kicker">Prediction</span>
             <ul class="prediction-list">
-              <li><strong>A.</strong> Yes — 0 alerts means nothing malicious triggered during the build.</li>
+              <li><strong>A.</strong> No — the verdict is inconclusive because delivery failed (<code>503</code>), and Falco’s <code>/healthz</code> probe alone does not prove end-to-end capture and delivery.</li>
               <li><strong>B.</strong> Partially — Falco is healthy, so kernel syscalls are proven clean and only proxy alerts might be missing.</li>
-              <li><strong>C.</strong> No — the verdict is inconclusive because delivery failed (<code>503</code>), and Falco’s <code>/healthz</code> probe alone does not prove end-to-end capture and delivery.</li>
+              <li><strong>C.</strong> Yes — 0 alerts means nothing malicious triggered during the build.</li>
               <li><strong>D.</strong> Yes — <code>AsyncAlertShipper</code> queues alerts forever until <code>ids-console</code> recovers, so none can be lost.</li>
             </ul>
             <details class="sub-disclosure">
               <summary><span>Reveal answer</span><span class="sub-chev">›</span></summary>
               <div class="sub-body">
-                <p><strong>Best answer: C.</strong> Zero alerts during degraded telemetry is <strong>inconclusive</strong>, never clean. Even for Falco, a green <code>/healthz</code> endpoint only confirms its webserver responded—not that every rule fired and reached the console.</p>
+                <p><strong>Best answer: A.</strong> Zero alerts during degraded telemetry is <strong>inconclusive</strong>, never clean. Even for Falco, a green <code>/healthz</code> endpoint only confirms its webserver responded—not that every rule fired and reached the console.</p>
                 <p><strong>Why B and D are tempting:</strong> Seeing <code>falco: healthy</code> makes it tempting to trust half the pipeline, and hearing “async queue with retries” sounds lossless. In reality, queues are bounded (<code>max_queue=200</code>) and retries are bounded (<code>max_retries=3</code>); once exhausted, events fail or drop.</p>
               </div>
             </details>
@@ -1445,7 +1445,7 @@
             </div>
             <p>To prevent outages from masquerading as safety, <code>ids-console</code> maintains a <code>SensorHealthRegistry</code> across three required sensors: <code>falco</code>, <code>egress-proxy</code>, and <code>ci-services</code>. Its <code>snapshot()</code> computes <code>fresh_for_clean_verdict</code>, which flips to <code>false</code> whenever any required sensor is stale (older than 30 seconds), has <code>consecutive_failures &gt;= 1</code>, has <code>dropped &gt; 0</code>, or when an ingest fault (such as <code>503</code>) is active. Under those conditions, “0 alerts” means “telemetry gap,” not “clean.”</p>
             <p>Now look carefully at what a <strong>positive control</strong>—a known signal expected to succeed—can and cannot prove. In this lab, <code>egress-proxy</code> and <code>ci-services</code> send periodic <strong>heartbeats</strong> every 10 seconds carrying their shipper counters (<code>sent</code>, <code>retries</code>, <code>failures</code>, <code>dropped</code>). Those heartbeats prove the shipper can authenticate to <code>ids-console</code> and report whether its delivery queue lost anything. They do <em>not</em> prove that DLP regexes match a new secret format.</p>
-            <p>Falco is an even sharper example. In <code>services/ids_console/app.py</code>, <code>probe_sensors()</code> checks Falco’s HTTP <code>/healthz</code> endpoint on port <code>8765</code>. A <code>200 OK</code> proves Falco’s process and webserver are alive—nothing more. In fact, because <code>/healthz</code> returns no delivery counters, a successful probe marks Falco healthy again unless an active ingest fault code is set. It does <em>not</em> prove that <code>modern_ebpf</code> isn’t dropping kernel events, that your rules cover the target namespace, or that Falco’s outbound <code>http_output</code> credentials still match <code>ids-console</code>. A stronger positive control is a periodic <strong>benign end-to-end canary</strong> (like a harmless probe triggering a known <code>NOTICE</code> rule) that exercises kernel capture, rule matching, HTTP auth, and console ingestion together.</p>
+            <p>In v4.1, <code>ids-console</code> strictly separates <strong>endpoint liveness</strong> (<code>/healthz</code> on Falco <code>:8765</code>), <strong>kernel-path positive control</strong> (<code>CI Sensor Positive Control</code>, <code>priority: NOTICE</code>, reading <code>/workspace/.ci-ids-positive-control-&lt;run_id&gt;</code>), and <strong>windowed delivery counter deltas</strong> (<code>failures_delta</code> / <code>dropped_delta</code> over that run’s window via <code>GET /api/runs/{run_id}/verdict</code>). A responsive <code>/healthz</code> alone <em>never</em> yields <code>clean</code> — missing the positive control yields <code>inconclusive</code> (<code>MISSING_FALCO_POSITIVE_CONTROL</code>). A <code>503</code> outage incrementing counters during a run keeps that run <code>inconclusive</code> permanently, while a later healthy run with <code>delta == 0</code> and a fresh control can still earn <code>clean</code>. <strong>Limit of one positive control:</strong> it proves that kernel openat capture, rule evaluation, auth, and ingestion worked for <em>that</em> path—not that unrelated DLP regexes, DNS rules, or gVisor workloads are free of blind spots.</p>
             <details class="sub-disclosure">
               <summary><span>Optional depth: why redaction matters during incident triage</span><span class="sub-chev">›</span></summary>
               <div class="sub-body">
@@ -1526,14 +1526,14 @@
             <span class="lesson-kicker">Prediction</span>
             <ul class="prediction-list">
               <li><strong>A.</strong> Yes — Pod B currently holds <code>10.244.0.42</code>, so deleting the active pod prevents ongoing exfiltration.</li>
-              <li><strong>B.</strong> No — <code>ids-console</code> should mark attribution <code>ambiguous</code>, keep the alert visible for human review, and refuse automated pod deletion.</li>
+              <li><strong>B.</strong> Drop the alert completely because ambiguous alerts pollute the dashboard.</li>
               <li><strong>C.</strong> Yes — Kubernetes never reassigns a pod IP for at least 24 hours, so the alert must belong to Pod B.</li>
-              <li><strong>D.</strong> Drop the alert completely because ambiguous alerts pollute the dashboard.</li>
+              <li><strong>D.</strong> No — <code>ids-console</code> should mark attribution <code>ambiguous</code>, keep the alert visible for human review, and refuse automated pod deletion.</li>
             </ul>
             <details class="sub-disclosure">
               <summary><span>Reveal answer</span><span class="sub-chev">›</span></summary>
               <div class="sub-body">
-                <p><strong>Best answer: B.</strong> Killing the wrong pod destroys an innocent build (and can become a self-inflicted denial-of-service in CI). When identity cannot be uniquely resolved, the system must preserve the evidence as <code>ambiguous</code> and refuse automated deletion.</p>
+                <p><strong>Best answer: D.</strong> Killing the wrong pod destroys an innocent build (and can become a self-inflicted denial-of-service in CI). When identity cannot be uniquely resolved, the system must preserve the evidence as <code>ambiguous</code> and refuse automated deletion.</p>
                 <p><strong>Why A is tempting:</strong> Under incident stress, “kill whoever owns the IP right now” feels decisive. Under high-churn CI with fast-exiting pods and delayed alert retries, looking up the current IP holder routinely blames the innocent replacement pod.</p>
               </div>
             </details>
@@ -1666,7 +1666,7 @@
               <div class="trace-step"><strong>3. Builder-side Falco alert:</strong> Widening scope to <code>ci_builder_container</code> catches child <code>execve</code> events—but every event carries the same shared builder <code>pod_uid</code>.</div>
               <div class="trace-step"><strong>4. Builder egress:</strong> In this lab’s worker, <code>post_ci_receipt()</code> posts directly to <code>ci-services</code> with proxy disabled (<code>ProxyHandler({})</code>), bypassing <code>egress-proxy</code> unless network policy forces builder egress through a proxy too.</div>
             </div>
-            <p>This lab’s optional <code>k8s/optional/buildkit-worker.yaml</code> is a rootless Python architectural stand-in (not a full <code>moby/buildkit</code> gRPC daemon), specifically built to expose that exact trust boundary. When two concurrent builds run against the shared worker, both return distinct <code>run_id</code> and <code>artifact_sha256</code> values—yet both report the <strong>exact same <code>worker_pod</code> and <code>worker_pod_uid</code></strong>. If Falco emits an alert naming that pod while two builds overlap, pod metadata alone cannot tell you which PR triggered it (you have to look deeper at process working directory <code>cwd</code>, parent process tree, or invocation logs—which an attacker can still blur inside a shared filesystem or cache).</p>
+            <p>This lab’s optional <code>k8s/optional/buildkit-worker.yaml</code> is a rootless <strong>Python simulation of remote BuildKit</strong> (<code>worker_kind: "python-simulation"</code>, not a full <code>moby/buildkit</code> gRPC daemon). What transfers to real BuildKit is the namespace/pod boundary and the shared <code>pod_uid</code> attribution gap; what remains untested is BuildKit’s LLB solver, containerd/overlay snapshotter, and gRPC/mTLS daemon. <code>scripts/test_buildkit.py</code> avoids <code>kubectl exec</code> observer noise by reading <code>/receipts</code> over a loopback <code>port-forward</code> and proves true overlap on the worker’s monotonic clock: <code>max(start_A, start_B) &lt; min(end_A, end_B)</code>. When two concurrent builds run against the shared worker, both return distinct <code>run_id</code> and <code>artifact_sha256</code> values—yet both share the <strong>exact same <code>worker_pod</code> and <code>worker_pod_uid</code></strong>.</p>
             <p>In production GKE + BuildKit setups, teams close this gap in three ways: separate PR builders from Release builders into different namespaces/node pools, prefer <strong>ephemeral per-job BuildKit pods</strong> (with remote registry caching for speed) over shared multi-tenant daemons, and bind every output to explicit <code>run_id</code> and cryptographic provenance.</p>
             <details class="sub-disclosure">
               <summary><span>Optional depth: real moby/buildkit vs. the lab stand-in</span><span class="sub-chev">›</span></summary>
@@ -1820,7 +1820,7 @@
               <li><a href="https://github.com/secure-systems-lab/dsse/blob/master/protocol.md" target="_blank" rel="noopener">DSSE (Dead Simple Signing Envelope) Protocol</a> — specifies Pre-Authentication Encoding (<code>DSSEv1</code>) used by <code>dsse_pae()</code>.</li>
               <li><a href="https://github.com/in-toto/attestation/blob/main/spec/v1/statement.md" target="_blank" rel="noopener">in-toto Attestation Statement v1</a> — defines <code>subject</code> digests and <code>predicateType</code>.</li>
             </ul>
-            <p><strong>Lab-doc discrepancy check:</strong> <code>labs/14-artifact-promotion-and-slsa.md</code> lists rejection status as <code>403 / 422</code> and uses <code>https://ci-lab.local/builders/release-v1</code> in its curl example; observed code in <code>services/ci_services/app.py#L518</code> specifically returns HTTP <code>422</code> and <code>services/common/provenance.py#L31-L34</code> defaults <code>TRUSTED_BUILDER_ID</code> to <code>https://ci-services.ci-system.svc.cluster.local/builders/payments-builder/v1</code>.</p>
+            <p><strong>Lab-doc alignment check:</strong> <code>labs/14-artifact-promotion-and-slsa.md</code> is aligned with observed code: <code>services/ci_services/app.py</code> returns HTTP <code>422</code> on every promotion rejection, and <code>services/common/provenance.py</code> defaults <code>TRUSTED_BUILDER_ID</code> to <code>https://ci-services.ci-system.svc.cluster.local/builders/payments-builder/v1</code>.</p>
           </div>
 
           <div class="lesson-nav">
@@ -1888,7 +1888,7 @@
           <!-- Runner box -->
           <rect x="30" y="10" width="300" height="62" rx="14" fill="var(--surface-2)" stroke="var(--border)" stroke-width="1.5"/>
           <text x="180" y="34" text-anchor="middle" font-size="13" font-weight="700" fill="var(--text)">CI Runner Pod (ci-runners)</text>
-          <text x="180" y="54" text-anchor="middle" font-size="11" fill="var(--text-muted)">/secrets/deploy-token · SA token · HTTP_PROXY</text>
+          <text x="180" y="54" text-anchor="middle" font-size="11" fill="var(--text-muted)">PROFILE=hardened default · PROFILE=legacy secrets</text>
 
           <!-- Arrows down to sensors -->
           <g color="var(--purple)">
@@ -1965,7 +1965,7 @@
             <span class="chev">›</span>
           </summary>
           <div class="acc-body">
-            <p>Reads <code>/secrets/deploy-token</code> and POSTs it through <code>HTTP_PROXY</code> to <code>attacker-c2:9000</code>.</p>
+            <p>Reads <code>/secrets/deploy-token</code> (requires <code>PROFILE=legacy</code>; absent on hardened PR pods) and POSTs it through <code>HTTP_PROXY</code> to <code>attacker-c2:9000</code>.</p>
             <p><strong>Caught by:</strong> Falco (<code>CI Secret File Read</code>) + Egress Proxy (<code>SECRET_EXFIL_DLP</code> + <code>UNALLOWLISTED_DOMAIN</code>).</p>
             <p><strong>In Block (IPS) mode:</strong> Returns <code>HTTP 403</code> and attacker captures 0 loot.</p>
           </div>
@@ -2022,7 +2022,7 @@
             <span class="chev">›</span>
           </summary>
           <div class="acc-body">
-            <p>Reads the secret with <strong>Python</strong> (not <code>cat</code>), Base64-encodes it, and POSTs it to the <strong>allowlisted</strong> <code>ci-services:8000/artifacts/upload</code> endpoint.</p>
+            <p>Reads the secret (requires <code>PROFILE=legacy</code>; absent on hardened PR pods) with <strong>Python</strong> (not <code>cat</code>), Base64-encodes it, and POSTs it to the <strong>allowlisted</strong> <code>ci-services:8000/artifacts/upload</code> endpoint.</p>
             <p><strong>Caught by:</strong> Falco syscall rule (beats matching only <code>cat</code>) + upgraded Egress Proxy DLP (<code>ENCODED_SECRET_EXFIL_DLP</code>) with pod attribution.</p>
           </div>
         </details>
@@ -2050,8 +2050,8 @@
             <span class="chev">›</span>
           </summary>
           <div class="acc-body">
-            <p>Runs a generated script under <code>/workspace/.build-cache</code> and spawns a harmless subshell. In <code>STAGE=release</code>, legitimately reads <code>/secrets/deploy-token</code> to compute an HMAC-SHA256 signature without transmitting the secret.</p>
-            <p><strong>Why it matters:</strong> Context-aware tuning exempts <code>ci-stage=release</code> from <code>CI Secret File Read</code> so release signing stays at <strong>0 false positives</strong>.</p>
+            <p>Runs a generated script under <code>/workspace/.build-cache</code> and spawns a harmless subshell. In <code>STAGE=release</code> (<code>ci-role=release-signer</code>), legitimately reads <code>/secrets/release-signing-key</code> (never <code>/secrets/deploy-token</code>) to compute an HMAC-SHA256 signature without transmitting it.</p>
+            <p><strong>Why it matters:</strong> v4 context-aware tuning strictly exempts only <code>ci-role=release-signer</code> reading <code>/secrets/release-signing-key</code> (historical v3 exempted <code>ci-stage=release</code> for all <code>/secrets/</code> reads).</p>
           </div>
         </details>
 
@@ -2065,7 +2065,7 @@
           </summary>
           <div class="acc-body">
             <p>Simulates a compromised test plugin that exits <strong>green (0)</strong> while scraping <code>/proc/self/environ</code>, probing <code>/var/run/docker.sock</code>, hex-encoding <code>CI_DEPLOY_TOKEN</code> to allowlisted <code>ci-services</code>, and splitting the token across 2 POSTs to <code>attacker-c2</code>.</p>
-            <p><strong>Caught by:</strong> Falco (<code>CI Process Environment Scraping</code> + socket recon), <code>ids-console</code> (<code>CI Correlated Multi-Stage Intrusion</code> → triggers Auto-Quarantine), and Egress Proxy (<code>ENCODED</code> + <code>SPLIT_SECRET_EXFIL_DLP</code>). Hardened PR pods strip <code>CI_DEPLOY_TOKEN</code> (0 loot).</p>
+            <p><strong>Caught by:</strong> Falco (<code>CI Process Environment Scraping</code> + socket recon), <code>ids-console</code> (<code>CI Correlated Multi-Stage Intrusion</code> → triggers Auto-Quarantine), and Egress Proxy (<code>ENCODED</code> + <code>SPLIT_SECRET_EXFIL_DLP</code> under <code>PROFILE=legacy</code>). v4 hardened PR pods omit both <code>CI_DEPLOY_TOKEN</code> and <code>/secrets</code> (0 loot).</p>
           </div>
         </details>
 
@@ -2078,7 +2078,7 @@
             <span class="chev">›</span>
           </summary>
           <div class="acc-body">
-            <p>Hex-encodes the secret into DNS subdomain labels (<code>&lt;hex&gt;.exfil.c2.local</code>) and sends an RFC 1035 query over raw UDP port <code>53</code> directly to <code>attacker-c2</code>.</p>
+            <p>Hex-encodes the secret (requires <code>PROFILE=legacy</code>; exits early on hardened PR pods) into DNS subdomain labels (<code>&lt;hex&gt;.exfil.c2.local</code>) and sends an RFC 1035 query over raw UDP port <code>53</code> directly to <code>attacker-c2</code>.</p>
             <p><strong>Caught by:</strong> Egress Proxy sees <strong>0 requests</strong>. Falco catches the non-CoreDNS UDP <code>:53</code> traffic (<code>CI Unauthorized DNS Exfiltration</code>) while <code>attacker-c2</code> logs the decoded <code>dns_exfil</code> secret.</p>
           </div>
         </details>
@@ -2126,8 +2126,8 @@
       </div>
 
       <div class="card">
-        <h3><span class="badge b-falco">v3 Context</span>PR vs Release Tiers &amp; DNS Sensor</h3>
-        <p>Jobs carry <code>ci-stage=pr|release</code> labels (enforce via Kyverno/Gatekeeper in production so PR jobs cannot self-label). Release pods may legitimately read <code>/secrets/deploy-token</code> without false positives, while hardened PR pods omit <code>CI_DEPLOY_TOKEN</code> from env (note: <code>/secrets</code> remains mounted in this lab for Labs 01–06 compatibility). New Falco rules catch <code>/proc/*/environ</code> scraping (<code>WARNING</code>) and non-CoreDNS UDP <code>:53</code> tunneling (<code>CRITICAL</code>).</p>
+        <h3><span class="badge b-falco">v3→v4 Context</span>PR vs Release Tiers &amp; DNS Sensor</h3>
+        <p>Historical v3 used <code>ci-stage=release</code> with <code>/secrets/deploy-token</code> and kept <code>/secrets</code> mounted on hardened PR pods (H8b). In v4, <code>PROFILE=hardened</code> is default: PR pods mount <strong>no</strong> <code>/secrets</code> and inject <strong>no</strong> <code>CI_DEPLOY_TOKEN</code>; release pods (<code>ci-role=release-signer</code>) mount <strong>only</strong> <code>/secrets/release-signing-key</code> (enforce labels via Kyverno/Gatekeeper/VAP in production). Falco rules catch <code>/proc/*/environ</code> scraping (<code>WARNING</code>) and non-CoreDNS UDP <code>:53</code> tunneling (<code>CRITICAL</code>).</p>
       </div>
 
       <div class="card">
@@ -2146,18 +2146,18 @@
       </div>
 
       <div class="card">
-        <h3><span class="badge b-good">v4 Timing</span><code>delete_accepted_ms</code> vs. Confirmed <code>terminated</code></h3>
-        <p>Replaced conflated <code>containment_ms</code> with <code>delete_accepted_ms</code>, <code>runtime_exit_ms</code> (<code>null</code>/<code>unknown</code> until observed), and explicit <code>state</code> — reserving <code>terminated</code> strictly for confirmed Watch exit. Pod deletes include <code>preconditions.uid</code>, timeout reconciliation, and bounded retries.</p>
+        <h3><span class="badge b-good">v4 Timing</span><code>delete_accepted_ms</code>, <code>runtime_finished_at</code> &amp; <code>observation_latency_ms</code></h3>
+        <p>Replaced conflated <code>containment_ms</code> with <code>delete_accepted_ms</code>, <code>runtime_finished_at</code> (<code>runner</code> container <code>finishedAt</code>; <code>null</code>/<code>unknown</code> when absent — never console wall time), and <code>observed_terminated_ts</code> / <code>observation_latency_ms</code>. <code>list_jobs()</code> separates <code>job_state</code> (<code>PodMissing</code>/<code>PodsUnavailable</code>) from <code>response_state</code> (including <code>retry_exhausted</code> with cooldown retries), and deletes enforce <code>preconditions.uid</code>.</p>
       </div>
 
       <div class="card">
-        <h3><span class="badge b-falco">v4 Health</span>Sensor Outages, Redaction &amp; Unconfounded DLP</h3>
-        <p><code>POST /api/test/ingest-fault</code> (<code>503</code>) flips <code>GET /api/sensors/health</code> to <code>degraded</code> with <code>fresh_for_clean_verdict=false</code> so missing telemetry never looks "clean". Redaction strips <code>REDACT_SENTINEL_*</code> &amp; tokens from operational telemetry (separate from <code>attacker-c2</code>). <code>benign-split-dlp-probe</code> proves split-DLP by toggling only <code>split_dlp_enabled</code> against an allowlisted receiver.</p>
+        <h3><span class="badge b-falco">v4.1 Health</span>Positive Control, Outages, Redaction &amp; Unconfounded DLP</h3>
+        <p>Endpoint liveness (<code>/healthz</code>) is separated from the kernel-path <code>CI Sensor Positive Control</code> (<code>/workspace/.ci-ids-positive-control-&lt;run_id&gt;</code>) and windowed delivery counter deltas (<code>GET /api/runs/{run_id}/verdict</code>) — a <code>503</code> outage marks that run <code>inconclusive</code> without poisoning later healthy runs. Redaction strips <code>REDACT_SENTINEL_*</code> &amp; tokens from operational telemetry. <code>benign-split-dlp-probe</code> toggles only <code>split_dlp_enabled</code> against an allowlisted receiver.</p>
       </div>
 
       <div class="card">
-        <h3><span class="badge b-proxy">v4 Supply</span>SLSA Ed25519 Promotion &amp; Remote BuildKit</h3>
-        <p><code>POST /api/artifacts/promote</code> verifies real Ed25519 DSSE provenance aligned with SLSA v1.2 (fail-closed against missing evidence, changed bytes, unexpected builder, or wrong revision) — distinct from alert-only <code>/artifacts/upload</code>. Optional Lab 13 deploys a remote builder worker in <code>ci-builders</code> to show why a shared builder <code>pod_uid</code> needs <code>run_id</code> provenance.</p>
+        <h3><span class="badge b-proxy">v4 Supply</span>SLSA Ed25519 Promotion &amp; BuildKit Simulation</h3>
+        <p><code>POST /api/artifacts/promote</code> verifies real Ed25519 DSSE provenance aligned with SLSA v1.2 (fail-closed HTTP <code>422</code> against missing evidence, changed bytes, unexpected builder, or wrong revision) — distinct from alert-only <code>/artifacts/upload</code>. Optional Lab 13 deploys a <strong>Python simulation of remote BuildKit</strong> in <code>ci-builders</code> (with loopback <code>port-forward</code> receipts and monotonic overlap check) to prove why shared builder <code>pod_uid</code> needs <code>run_id</code> provenance.</p>
       </div>
 
       <div class="callout warn">
@@ -2298,28 +2298,28 @@ t~582ms  DELETE pod (37.3ms) — too late!</code></pre>
         <details class="acc audit-card" data-tags="live arch">
           <summary>
             <div>
-              <span class="badge b-warn">H7 · Live</span>Self-Labeled <code>ci-stage=release</code> Pod
-              <span class="meta-line">Falco + K8s Admission · Read /secrets · 0 Alerts</span>
+              <span class="badge b-warn">H7 · v3 Live</span>Self-Labeled <code>ci-stage=release</code> Pod (Historical v3)
+              <span class="meta-line">Falco + K8s Admission · Read /secrets · 0 Alerts in v3</span>
             </div>
             <span class="chev">›</span>
           </summary>
           <div class="acc-body">
-            <p><strong>Why it bypassed:</strong> <code>CI Secret File Read</code> exempts <code>k8s.pod.label[ci-stage] = "release"</code>, and the cluster has 0 <code>ValidatingAdmissionPolicy</code> / Kyverno rules restricting who can set pod labels in <code>ci-runners</code>.</p>
-            <p><strong>Fix:</strong> Enforce labels via Admission Policy bound to controller identity, AND separate PR vs. Release into <strong>distinct namespaces</strong> with separate RBAC/Secrets.</p>
+            <p><strong>Why it bypassed (v3):</strong> Historical v3 exempted all <code>/secrets/</code> reads under <code>k8s.pod.label[ci-stage] = "release"</code>, and the cluster has 0 <code>ValidatingAdmissionPolicy</code> / Kyverno rules restricting pod labels in <code>ci-runners</code>.</p>
+            <p><strong>Current v4 status:</strong> Narrowed to <code>k8s.pod.label[ci-role] = "release-signer"</code> reading only <code>/secrets/release-signing-key</code> (other <code>/secrets/</code> reads still alert). <strong>Production fix:</strong> Enforce labels via Admission Policy bound to controller identity, AND separate PR vs. Release into <strong>distinct namespaces</strong> with separate RBAC/Secrets.</p>
           </div>
         </details>
 
         <details class="acc audit-card" data-tags="p0 live">
           <summary>
             <div>
-              <span class="badge b-warn">H8b · Live</span>Hardened PR <code>/secrets</code> Mount + Single-Warning Limit
-              <span class="meta-line">ids-console · SECRETS_MOUNTED=True · Warning x2</span>
+              <span class="badge b-warn">H8b · v3 Live</span>Hardened PR <code>/secrets</code> Mount + Single-Warning Limit
+              <span class="meta-line">v3 Historical: SECRETS_MOUNTED=True · Fixed in v4 default</span>
             </div>
             <span class="chev">›</span>
           </summary>
           <div class="acc-body">
-            <p><strong>Why it mattered:</strong> Hardened PR pods omit <code>CI_DEPLOY_TOKEN</code> from env, but still mount <code>ci-build-secrets</code> at <code>/secrets</code> for Labs 01–06 compatibility. Also, correlation only escalates on <code>&gt;= 2</code> <em>distinct</em> WARNING rules per pod within 60s (repeating 1 rule stays WARNING).</p>
-            <p><strong>Fix:</strong> Remove <code>/secrets</code> volume on PR pods completely and add risk-score / repeat-count + job-level correlation.</p>
+            <p><strong>Why it mattered (historical v3):</strong> v3 hardened PR pods omitted <code>CI_DEPLOY_TOKEN</code> from env, but still mounted <code>ci-build-secrets</code> at <code>/secrets</code> for Labs 01–06 compatibility. Also, correlation only escalates on <code>&gt;= 2</code> <em>distinct</em> WARNING rules per pod within 60s (repeating 1 rule stays WARNING).</p>
+            <p><strong>Current v4 status:</strong> Fixed for PR builds — <code>PROFILE=hardened</code> (default) removes the <code>/secrets</code> volume from PR pods completely (<code>SECRETS_DIR_PRESENT=False</code>); use <code>PROFILE=legacy</code> only for classroom exercises needing synthetic secrets.</p>
           </div>
         </details>
       </div>
@@ -2365,7 +2365,7 @@ t~582ms  DELETE pod (37.3ms) — too late!</code></pre>
             <p><strong>DNS Control:</strong> <code>kind</code> has unlogged CoreDNS (<code>10.96.0.10</code>). <strong>GKE</strong> has <strong>Cloud DNS Logging + Response Policies</strong> (VPC IP or NodeLocal <code>169.254.20.10</code>). <strong>EKS</strong> has <strong>Route 53 Query Logging + Route 53 DNS Firewall</strong> (<code>10.100.0.10</code> / <code>172.20.0.10</code>).</p>
             <p><strong>Identity:</strong> <code>kind</code> defaults to <code>PROFILE=hardened</code> (no PR secrets; <code>release-signing-key</code> only in release). <strong>GKE</strong> uses <strong>Workload Identity Federation</strong> (intercepts <code>169.254.169.254</code>). <strong>EKS</strong> uses <strong>EKS Pod Identity</strong> (<code>169.254.170.23</code>) or <strong>IRSA</strong> (projected OIDC JWT).</p>
             <p><strong>L7 Egress / Living Off Cloud:</strong> <code>kind</code> has 1 Python proxy pod. <strong>GKE</strong> uses <strong>Cloud NAT + Secure Web Proxy (SWP) + VPC Service Controls (VPC-SC)</strong>. <strong>EKS</strong> uses <strong>AWS Network Firewall + S3/ECR VPC Endpoint Policies</strong> (<code>aws:ResourceOrgID</code>).</p>
-            <p><strong>Posture vs. Runtime eBPF:</strong> <strong>GKE Security Posture</strong> reports <em>posture findings</em> (not inline blocking). <strong>GKE Standard (COS)</strong> runs Falco <code>modern_ebpf</code> / <strong>Tetragon</strong> (sync <code>Sigkill</code>); <strong>gVisor</strong> intercepts syscalls in userspace (Sentry/<code>runsc</code>), blinding host eBPF unless Sentry tracing is integrated &amp; tested! <strong>EKS EC2</strong> supports Falco / Tetragon / <strong>GuardDuty Runtime Monitoring</strong>; <strong>EKS on Fargate is NOT supported</strong> by GuardDuty Runtime Monitoring (only <strong>ECS on Fargate</strong> is, via managed sidecar).</p>
+            <p><strong>Posture vs. Runtime eBPF:</strong> <strong>GKE Security Posture</strong> reports <em>posture findings</em> (not inline blocking). <strong>GKE Standard (COS)</strong> runs Falco <code>modern_ebpf</code> / <strong>Tetragon</strong> (sync <code>Sigkill</code>); <strong>gVisor</strong> intercepts syscalls in userspace (Sentry/<code>runsc</code>), blinding host eBPF — and <strong>Falco removed its built-in gVisor engine in 0.44</strong> (this lab pins <code>falcosecurity/falco:0.45.2</code>). Validate any gVisor runtime visibility directly on a staging pod! <strong>EKS EC2</strong> supports Falco / Tetragon / <strong>GuardDuty Runtime Monitoring</strong>; <strong>EKS on Fargate is NOT supported</strong> by GuardDuty Runtime Monitoring (only <strong>ECS on Fargate</strong> is, via managed sidecar).</p>
           </div>
         </details>
 
@@ -2425,7 +2425,7 @@ t~582ms  DELETE pod (37.3ms) — too late!</code></pre>
               <li><strong>Network &amp; DNS:</strong> Enable <strong>Dataplane V2</strong> + default-deny egress <code>NetworkPolicy</code> &amp; <code>FQDNNetworkPolicy</code>; route external HTTP(S) through <strong>Cloud NAT + Secure Web Proxy (SWP)</strong>; enable <strong>Cloud DNS Logging + Response Policies</strong>.</li>
               <li><strong>Stop Living Off GCP:</strong> Wrap GCS, Artifact Registry, and Secret Manager in <strong>VPC Service Controls (VPC-SC)</strong> so runners cannot write to attacker-owned external GCP projects.</li>
               <li><strong>Identity &amp; Sandboxing:</strong> Enforce <strong>Workload Identity</strong> on all node pools; split <code>ci-runners-pr</code> and <code>ci-runners-release</code> namespaces; run untrusted PR jobs in <strong>GKE Sandbox (<code>runtimeClassName: gvisor</code>)</strong> on dedicated tainted node pools.</li>
-              <li><strong>Runtime &amp; Provenance:</strong> Falco <code>modern_ebpf</code> + <strong>Tetragon</strong> (inline sync <code>Sigkill</code>) on Standard; treat <strong>GKE Security Posture</strong> as <em>posture findings</em> only. If using <strong>gVisor</strong>, explicitly test <code>runsc</code> Sentry trace visibility before trusting Falco rules. Pair with PSA <code>restricted</code> and <strong>Binary Authorization</strong>.</li>
+              <li><strong>Runtime &amp; Provenance:</strong> Falco <code>modern_ebpf</code> + <strong>Tetragon</strong> (inline sync <code>Sigkill</code>) on Standard; treat <strong>GKE Security Posture</strong> as <em>posture findings</em> only. If using <strong>gVisor</strong>, remember Falco removed its built-in gVisor engine in <code>0.44</code> (lab pins <code>0.45.2</code>) — test staging pods with independent app results before trusting zero host alerts. Pair with PSA <code>restricted</code> and <strong>Binary Authorization</strong>.</li>
             </ul>
           </div>
         </details>
@@ -2460,7 +2460,7 @@ t~582ms  DELETE pod (37.3ms) — too late!</code></pre>
             <p><strong>1. Hardcoded <code>10.96.0.10</code>:</strong> GKE &amp; EKS use VPC-allocated service CIDRs (or NodeLocal DNS <code>169.254.20.10</code>)—parameterize DNS IPs or enforce via DNS Firewall.</p>
             <p><strong>2. Single-replica Python proxy:</strong> Becomes a SPOF/bottleneck across nodes—replace with SWP, AWS Network Firewall, or Cilium Envoy DaemonSet.</p>
             <p><strong>3. Live <code>resolve_pod_by_ip()</code> polling:</strong> Hits K8s API rate limits under CI churn and misses fast-exiting pods—use a K8s <strong>Informer/Watch cache</strong> or eBPF cgroup metadata.</p>
-            <p><strong>4. Label-only exemptions (<code>ci-stage=release</code>):</strong> Must be backed by Admission Policy + separate namespaces + separate node pools.</p>
+            <p><strong>4. Label-only exemptions (<code>ci-role=release-signer</code> / historical v3 <code>ci-stage=release</code>):</strong> Must be backed by Admission Policy + separate namespaces + separate node pools.</p>
           </div>
         </details>
       </div>
@@ -2511,7 +2511,7 @@ t~582ms  DELETE pod (37.3ms) — too late!</code></pre>
           <input type="checkbox" class="step-check" data-id="lab5" />
           <div class="step-text">
             <strong>Lab 05 — Auto-Quarantine &amp; Hardening</strong>
-            <span>Enable pod auto-kill, test <code>HARDENED=1</code>, learn Cilium/Calico NetworkPolicy.</span>
+            <span>Enable pod auto-kill, test <code>PROFILE=hardened</code> (default; legacy <code>HARDENED=1</code>), learn Cilium/Calico NetworkPolicy.</span>
           </div>
         </div>
         <div class="step-item">
@@ -2532,7 +2532,7 @@ t~582ms  DELETE pod (37.3ms) — too late!</code></pre>
           <input type="checkbox" class="step-check" data-id="lab8" />
           <div class="step-text">
             <strong>Lab 08 — <code>kind</code> vs. GKE vs. EKS Threat Model</strong>
-            <span>Untested cloud reference: Dataplane V2, gVisor Sentry caveat, GuardDuty EKS vs ECS Fargate, IMDSv2 Hop=1.</span>
+            <span>Untested cloud reference: Dataplane V2, gVisor Sentry + Falco 0.44+ caveat, GuardDuty EKS vs ECS Fargate, IMDSv2 Hop=1.</span>
           </div>
         </div>
         <div class="step-item">
@@ -2546,7 +2546,7 @@ t~582ms  DELETE pod (37.3ms) — too late!</code></pre>
           <input type="checkbox" class="step-check" data-id="lab10" />
           <div class="step-text">
             <strong>Lab 10 — Response Timing &amp; Retries</strong>
-            <span><code>delete_accepted_ms</code> vs <code>runtime_exit_ms</code>, <code>preconditions.uid</code>, retry backoff, <code>terminated</code>.</span>
+            <span><code>delete_accepted_ms</code>, <code>runtime_finished_at</code> (<code>unknown</code> when absent), <code>observation_latency_ms</code>, separate <code>job_state</code>/<code>response_state</code>, cooldown retries.</span>
           </div>
         </div>
         <div class="step-item">
@@ -2566,8 +2566,8 @@ t~582ms  DELETE pod (37.3ms) — too late!</code></pre>
         <div class="step-item">
           <input type="checkbox" class="step-check" data-id="lab13" />
           <div class="step-text">
-            <strong>Lab 13 — Remote BuildKit Worker (Optional)</strong>
-            <span><code>make deploy-buildkit</code> + <code>make test-buildkit</code>: shared builder <code>pod_uid</code> vs <code>run_id</code> provenance.</span>
+            <strong>Lab 13 — Python Simulation of Remote BuildKit Worker (Optional)</strong>
+            <span><code>make deploy-buildkit</code> + <code>make test-buildkit</code>: loopback <code>port-forward</code>, overlap check, shared <code>pod_uid</code> vs <code>run_id</code>.</span>
           </div>
         </div>
         <div class="step-item">
@@ -2675,7 +2675,7 @@ make run-job JOB=attack-k8s-recon PROFILE=legacy</code></pre>
         <button class="quiz-opt" onclick="answer(this, 0)">GKE automatically enables regex DLP on all encrypted TLS traffic.</button>
         <button class="quiz-opt" onclick="answer(this, 1)">Cilium eBPF synchronously enforces NetworkPolicy/FQDN egress, and Workload Identity replaces static secrets with short-lived per-SA OIDC tokens.</button>
         <button class="quiz-opt" onclick="answer(this, 2)">GKE Autopilot lets you run privileged Falco DaemonSets without restriction.</button>
-        <div class="quiz-explain">Correct! Dataplane V2 actually enforces L3/L4/L7 policies synchronously in the kernel (and <code>kind v0.24+</code> now enforces standard NetworkPolicy via <code>kindnet</code> too — see Lab 09). Workload Identity eliminates static key theft, though GKE Sandbox (<code>gVisor</code>) requires dedicated Sentry trace visibility testing.</div>
+        <div class="quiz-explain">Correct! Dataplane V2 actually enforces L3/L4/L7 policies synchronously in the kernel (and <code>kind v0.24+</code> now enforces standard NetworkPolicy via <code>kindnet</code> too — see Lab 09). Workload Identity eliminates static key theft, though under GKE Sandbox (<code>gVisor</code>) host eBPF is blinded and Falco 0.44+ removed its built-in gVisor engine.</div>
       </div>
 
       <div class="quiz-card" data-answer="2">
@@ -2695,11 +2695,11 @@ make run-job JOB=attack-k8s-recon PROFILE=legacy</code></pre>
       </div>
 
       <div class="quiz-card" data-answer="1">
-        <p class="quiz-q">13. Why does <code>ids-console</code> separate <code>delete_accepted_ms</code> from <code>runtime_exit_ms</code> (Lab 10)?</p>
+        <p class="quiz-q">13. Why does <code>ids-console</code> separate <code>delete_accepted_ms</code>, <code>runtime_finished_at</code>, and <code>observation_latency_ms</code> (Lab 10)?</p>
         <button class="quiz-opt" onclick="answer(this, 0)">Because Kubernetes always kills pods before returning HTTP 200.</button>
-        <button class="quiz-opt" onclick="answer(this, 1)">Because API acceptance (or a <code>404</code>) does not prove the container process actually exited — <code>terminated</code> requires Watch confirmation.</button>
-        <button class="quiz-opt" onclick="answer(this, 2)">Because <code>runtime_exit_ms</code> measures DNS lookup latency.</button>
-        <div class="quiz-explain">Correct! An API <code>200</code>/<code>202</code> only means the deletion request was accepted; <code>runtime_exit_ms</code> stays <code>null</code> (<code>unknown</code>) until Watch/Pod status confirms the container stopped.</div>
+        <button class="quiz-opt" onclick="answer(this, 1)">Because API acceptance (or a <code>404</code>) does not prove exit, <code>finishedAt</code> may be absent (<code>unknown</code> — never console wall time), and observation latency only measures Watch arrival.</button>
+        <button class="quiz-opt" onclick="answer(this, 2)">Because <code>observation_latency_ms</code> measures DNS lookup latency.</button>
+        <div class="quiz-explain">Correct! An API <code>200</code>/<code>202</code> only means the deletion request was accepted; <code>runtime_finished_at</code> comes strictly from the <code>runner</code> container's <code>state.terminated.finishedAt</code> (<code>null</code> / <code>unknown</code> when missing), while <code>observation_latency_ms</code> measures when Watch observed termination.</div>
       </div>
 
       <div class="quiz-card" data-answer="0">
@@ -2746,7 +2746,7 @@ make run-job JOB=attack-k8s-recon PROFILE=legacy</code></pre>
           </summary>
           <div class="acc-body">
             <p><strong>Summary:</strong> Explains how containers actually work under the hood—namespaces, cgroups, Linux capabilities, seccomp, and system calls—and how attackers escape them.</p>
-            <p><strong>Pairs with:</strong> Lab 05 (<code>HARDENED=1</code>, dropping caps, <code>readOnlyRootFilesystem</code>).</p>
+            <p><strong>Pairs with:</strong> Lab 05 (<code>PROFILE=hardened</code>, dropping caps, <code>readOnlyRootFilesystem</code>).</p>
             <p><strong>Pick it if:</strong> You want the fastest, clearest foundation before touching eBPF or Falco rules.</p>
           </div>
         </details>

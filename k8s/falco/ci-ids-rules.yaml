@@ -156,14 +156,26 @@ data:
       tags: [ci_ids, dns_exfil, proxy_bypass]
 
     - rule: CI BuildKit Worker Execution
-      desc: Observe build step execution inside the optional remote BuildKit worker namespace (ci-builders) for Lab 13 runner-vs-builder coverage comparisons
+      desc: Observe per-run build step execution inside the optional Python-simulated remote BuildKit worker namespace (ci-builders) for Lab 13 runner-vs-builder coverage comparisons
       condition: >
         ci_builder_container and
         evt.type in (execve, execveat) and
-        proc.name in (python3, sh, bash, dash) and
-        not (proc.cmdline contains "/opt/buildkit-worker/worker.py")
+        proc.cmdline contains "/workspace/run-"
       output: >
         CI remote BuildKit worker executed build step
         (pod=%k8s.pod.name ns=%k8s.ns.name proc=%proc.name cmd=%proc.cmdline cwd=%proc.cwd)
       priority: NOTICE
       tags: [ci_ids, buildkit, remote_builder]
+
+    - rule: CI Sensor Positive Control
+      desc: Harmless per-run positive control read inside a CI runner proving live kernel-to-Falco-to-console event delivery
+      condition: >
+        ci_runner_container and
+        evt.type in (open, openat, openat2) and
+        evt.is_open_read=true and
+        fd.name startswith "/workspace/.ci-ids-positive-control-"
+      output: >
+        CI runner positive control read
+        (pod=%k8s.pod.name ns=%k8s.ns.name file=%fd.name proc=%proc.name)
+      priority: NOTICE
+      tags: [ci_ids, positive_control]

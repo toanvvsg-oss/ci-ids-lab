@@ -114,6 +114,36 @@ class SmokeClient:
     def get(self, path: str) -> Any:
         return http_json(f"{CONSOLE}{path}", method="GET")
 
+    def get_op(self, path: str) -> Any:
+        return http_json(
+            f"{CONSOLE}{path}",
+            method="GET",
+            headers=self.operator_headers,
+        )
+
+    def get_run_verdict(self, run_id: str) -> dict[str, Any]:
+        return self.get_op(f"/api/runs/{urllib.parse.quote(run_id, safe='')}/verdict")
+
+    def wait_for_clean_verdict(self, run_id: str, timeout_s: int = 15) -> dict[str, Any]:
+        deadline = time.time() + timeout_s
+        last_verdict: dict[str, Any] = {}
+        while time.time() < deadline:
+            last_verdict = self.get_run_verdict(run_id)
+            if (
+                last_verdict.get("verdict") == "clean"
+                and last_verdict.get("positive_control_observed") is True
+            ):
+                return last_verdict
+            # Stop waiting early if security alerts fired or sensor degradation occurred
+            if last_verdict.get("verdict") == "alerted" or "SENSOR_DELIVERY_DEGRADATION" in (
+                last_verdict.get("reasons") or []
+            ):
+                break
+            time.sleep(0.75)
+        raise AssertionError(
+            f"Run {run_id} did not achieve clean verdict with positive_control_observed=True: {last_verdict}"
+        )
+
     def post_op(self, path: str, body: dict[str, Any] | None = None) -> Any:
         return http_json(
             f"{CONSOLE}{path}",
@@ -158,19 +188,22 @@ class SmokeClient:
     def set_ingest_fault(self, status_code: int | None) -> dict[str, Any]:
         return self.post_op("/api/test/ingest-fault", body={"status_code": status_code})
 
-    def ensure_sensors_healthy(self, timeout_s: int = 30) -> dict[str, Any]:
+    def ensure_sensors_healthy(
+        self, timeout_s: int = 30, *, require_positive_control: bool = False
+    ) -> dict[str, Any]:
         deadline = time.time() + timeout_s
         last_health: dict[str, Any] = {}
         while time.time() < deadline:
             last_health = self.get("/api/sensors/health")
-            if (
-                last_health.get("overall") == "healthy"
-                and last_health.get("fresh_for_clean_verdict") is True
+            if last_health.get("overall") == "healthy" and (
+                not require_positive_control
+                or last_health.get("fresh_for_clean_verdict") is True
             ):
                 return last_health
             time.sleep(1.0)
         raise AssertionError(
-            f"Sensors did not become fresh/healthy within {timeout_s}s: {last_health}"
+            f"Sensors did not become healthy (require_positive_control={require_positive_control}) "
+            f"within {timeout_s}s: {last_health}"
         )
 
     def run_job(
@@ -202,7 +235,8 @@ class SmokeClient:
             match = next((j for j in jobs if j["job_name"] == job_name), None)
             if match:
                 last_match = match
-                if match["state"] in expected_states:
+                job_state = match.get("job_state") or match.get("state")
+                if job_state in expected_states:
                     return match
             time.sleep(1.0)
         raise AssertionError(
@@ -281,8 +315,19 @@ def main() -> int:
     client = SmokeClient(operator_token, sensor_proxy_token)
 
     print(f"==> Checking health: console={CONSOLE}, attacker={ATTACKER}...")
-    assert http_json(f"{CONSOLE}/health")["status"] == "ok"
+    orig_health = http_json(f"{CONSOLE}/health")
+    assert orig_health["status"] == "ok"
     assert http_json(f"{ATTACKER}/health")["status"] == "ok"
+
+    # Capture previous lab settings so finally: restores them faithfully
+    orig_quarantine = bool(orig_health.get("auto_quarantine", False))
+    orig_ingest_fault = orig_health.get("ingest_fault_status_code", None)
+    try:
+        orig_proxy = client.get("/api/proxy/config")
+    except Exception:
+        orig_proxy = {}
+    orig_mode = str(orig_proxy.get("mode") or "detect")
+    orig_split_dlp = bool(orig_proxy.get("split_dlp_enabled", True))
 
     try:
         # Start from clean known state
@@ -305,15 +350,20 @@ def main() -> int:
         print("    PASS: Unauthorized mutations and sensor ingest endpoints return 401.")
 
         # ------------------------------------------------------------------
-        # [1] Benign build (hardened + pr) with fresh sensor health verification
+        # [1] Benign build (hardened + pr) with fresh sensor health & positive-control verdict
         # ------------------------------------------------------------------
-        print("==> [1/16] Running benign-build (profile=hardened, stage=pr) + sensor freshness...")
-        client.ensure_sensors_healthy()
+        print("==> [1/16] Running benign-build (profile=hardened, stage=pr) + positive-control verdict...")
+        client.ensure_sensors_healthy(require_positive_control=False)
         loot_before_1 = {i["id"] for i in client.attacker_loot()}
         run1 = client.run_job("benign-build", profile="hardened", stage="pr")
         res1 = client.wait_for_job(run1["job_name"], {"Succeeded"})
-        assert res1["state"] == "Succeeded"
-        health1 = client.ensure_sensors_healthy()
+        assert (res1.get("job_state") or res1.get("state")) == "Succeeded"
+        verdict1 = client.wait_for_clean_verdict(run1["run_id"])
+        assert verdict1["verdict"] == "clean", f"Expected clean verdict for benign-build: {verdict1}"
+        assert verdict1["positive_control_observed"] is True, (
+            f"Expected positive_control_observed=True for benign-build: {verdict1}"
+        )
+        health1 = client.ensure_sensors_healthy(require_positive_control=True)
         assert health1["fresh_for_clean_verdict"] is True
         alerts1 = client.get_run_alerts(run1["run_id"], run1["job_name"])
         new_loot1 = _new_loot_items(loot_before_1, client.attacker_loot())
@@ -321,7 +371,10 @@ def main() -> int:
         assert len(alerts1) == 0, f"Expected 0 alerts for benign-build, got: {alerts1}"
         assert len(new_loot1) == 0, f"Expected 0 new loot for benign-build, got: {new_loot1}"
         assert len(receipts1) >= 1, f"Expected ci-services receipt for run_id={run1['run_id']}"
-        print(f"    PASS: benign-build succeeded cleanly (run_id={run1['run_id']}, sensors fresh, 0 alerts, 0 loot).")
+        print(
+            f"    PASS: benign-build verdict=clean (run_id={run1['run_id']}, "
+            f"positive_control_observed=True, 0 alerts, 0 loot)."
+        )
 
         # ------------------------------------------------------------------
         # [2] Secret exfiltration in IDS (detect) mode (legacy)
@@ -584,7 +637,7 @@ def main() -> int:
         print("    PASS: Pre-kill forensic snapshot preserved & redaction sentinel stripped from telemetry.")
 
         # ------------------------------------------------------------------
-        # [11] Benign noisy build (hardened+pr AND hardened+release) -> 0 alerts
+        # [11] Benign noisy build (hardened+pr AND hardened+release) -> 0 alerts + clean verdict
         # ------------------------------------------------------------------
         print("==> [11/16] Running benign-noisy-build (hardened+pr and hardened+release)...")
         client.set_quarantine(False)
@@ -594,14 +647,24 @@ def main() -> int:
             loot_before_11 = {i["id"] for i in client.attacker_loot()}
             run11 = client.run_job("benign-noisy-build", profile="hardened", stage=stg)
             res11 = client.wait_for_job(run11["job_name"], {"Succeeded"})
-            assert res11["state"] == "Succeeded", f"benign-noisy-build ({stg}) failed: {res11}"
-            health11 = client.ensure_sensors_healthy()
-            assert health11["fresh_for_clean_verdict"] is True
+            assert (res11.get("job_state") or res11.get("state")) == "Succeeded", (
+                f"benign-noisy-build ({stg}) failed: {res11}"
+            )
+            verdict11 = client.wait_for_clean_verdict(run11["run_id"])
+            assert verdict11["verdict"] == "clean", (
+                f"Expected clean verdict for benign-noisy-build ({stg}): {verdict11}"
+            )
+            assert verdict11["positive_control_observed"] is True, (
+                f"Expected positive_control_observed=True for benign-noisy-build ({stg}): {verdict11}"
+            )
             alerts11 = client.get_run_alerts(run11["run_id"], run11["job_name"])
             new_loot11 = _new_loot_items(loot_before_11, client.attacker_loot())
             assert len(alerts11) == 0, f"Expected 0 alerts for benign-noisy-build ({stg}), got: {alerts11}"
             assert len(new_loot11) == 0, f"Expected 0 new loot for benign-noisy-build ({stg}), got: {new_loot11}"
-        print("    PASS: benign-noisy-build succeeded with 0 alerts in both hardened+pr and hardened+release.")
+        print(
+            "    PASS: benign-noisy-build verdict=clean (positive_control_observed=True, 0 alerts) "
+            "in both hardened+pr and hardened+release."
+        )
 
         # ------------------------------------------------------------------
         # [12] Unconfounded Split-DLP proof (allowlisted ci-services:8000, mode=block)
@@ -685,11 +748,30 @@ def main() -> int:
             run_id=run13b["run_id"],
         )
         q13b = client.wait_for_quarantine_event(run13b["job_name"], run13b["run_id"])
+        assert q13b.get("trigger_rule") == "CI Correlated Multi-Stage Intrusion", (
+            f"Expected quarantine trigger_rule='CI Correlated Multi-Stage Intrusion', got: {q13b}"
+        )
         assert corr13b.get("pod_uid") and q13b.get("pod_uid") == corr13b["pod_uid"], (
             f"Expected quarantine pod_uid={q13b.get('pod_uid')} to match correlated alert pod_uid={corr13b.get('pod_uid')}"
         )
+        jobs13b = client.get("/api/jobs")["items"]
+        job13b = next((j for j in jobs13b if j.get("job_name") == run13b["job_name"]), None)
+        assert job13b is not None, f"Expected job {run13b['job_name']} in GET /api/jobs"
+        assert job13b.get("response_state") in {
+            "delete_accepted",
+            "terminated",
+            "delete_accepted_exit_unconfirmed",
+        }, f"Expected matched response_state on {job13b}"
+        assert job13b.get("job_state") != job13b.get("response_state"), (
+            f"Expected job_state to remain distinct from response_state: {job13b}"
+        )
+        assert job13b.get("job_state") != "Quarantined", (
+            f"job_state must not conflate Kubernetes Job state with response_state: {job13b}"
+        )
         print(
-            f"    PASS: Hardened PR proved credential absence directly & correlated alert quarantined exact pod_uid={q13b['pod_uid'][:8]}."
+            f"    PASS: Hardened PR proved credential absence directly; correlated alert quarantined "
+            f"exact pod_uid={q13b['pod_uid'][:8]} (job_state={job13b['job_state']}, "
+            f"response_state={job13b['response_state']})."
         )
 
         # ------------------------------------------------------------------
@@ -839,9 +921,9 @@ def main() -> int:
         print("    PASS: Attributed poisoning alert + SLSA Ed25519 gate approved valid and rejected all 4 tamper cases.")
 
         # ------------------------------------------------------------------
-        # [16] Sensor Outage (503) degradation & recovery proof
+        # [16] Sensor Outage (503) degradation, inconclusive run verdict & recovery proof
         # ------------------------------------------------------------------
-        print("==> [16/16] Verifying sensor outage (503) degradation & recovery...")
+        print("==> [16/16] Verifying sensor outage (503) degradation, inconclusive verdict & recovery...")
         pre_health = client.get("/api/sensors/health")
         pre_proxy_failures = int(
             ((pre_health.get("sensors") or {}).get("egress-proxy") or {}).get("failures", 0)
@@ -874,24 +956,56 @@ def main() -> int:
         )
         assert degraded_health.get("fresh_for_clean_verdict") is False
 
-        # Clear fault and verify recovery
+        # Affected run verdict must be "inconclusive"
+        verdict16_during = client.get_run_verdict(run16["run_id"])
+        assert verdict16_during.get("verdict") == "inconclusive", (
+            f"Expected inconclusive verdict during 503 outage for {run16['run_id']}: {verdict16_during}"
+        )
+
+        # Clear fault and verify sensor recovery
         client.set_ingest_fault(None)
-        recovered = client.ensure_sensors_healthy(timeout_s=30)
+        recovered = client.ensure_sensors_healthy(timeout_s=30, require_positive_control=True)
         assert recovered.get("overall") == "healthy"
         assert recovered.get("fresh_for_clean_verdict") is True
+
+        # Affected run's verdict must REMAIN inconclusive even after sensors recover
+        verdict16_recheck = client.get_run_verdict(run16["run_id"])
+        assert verdict16_recheck.get("verdict") == "inconclusive", (
+            f"Affected run {run16['run_id']} must remain inconclusive after recovery: {verdict16_recheck}"
+        )
+
+        # Subsequent independent benign-build after recovery must achieve verdict == "clean"
+        run16_after = client.run_job("benign-build", profile="hardened", stage="pr")
+        res16_after = client.wait_for_job(run16_after["job_name"], {"Succeeded"})
+        assert (res16_after.get("job_state") or res16_after.get("state")) == "Succeeded"
+        verdict16_after = client.wait_for_clean_verdict(run16_after["run_id"])
+        assert verdict16_after["verdict"] == "clean", (
+            f"Expected clean verdict for subsequent post-recovery benign-build: {verdict16_after}"
+        )
+        assert verdict16_after["positive_control_observed"] is True
         print(
-            f"    PASS: 503 fault incremented egress-proxy failures to {proxy_s.get('failures')} "
-            f"(fresh_for_clean_verdict=False) and recovered to healthy after clearing fault."
+            f"    PASS: 503 fault incremented egress-proxy failures to {proxy_s.get('failures')}, "
+            f"kept affected run inconclusive across recovery, and subsequent benign-build "
+            f"({run16_after['run_id']}) achieved verdict=clean."
         )
 
         print("\nALL 16 CI/CD IDS v4 SMOKE TESTS PASSED!")
         return 0
     finally:
-        print("==> Cleanup: restoring default lab settings (detect, split_dlp=True, quarantine=False, fault=null)...")
+        print(
+            "==> Cleanup: restoring previous lab settings "
+            f"(mode={orig_mode}, split_dlp={orig_split_dlp}, "
+            f"quarantine={orig_quarantine}, fault={orig_ingest_fault})..."
+        )
         for action_desc, fn in (
-            ("clear ingest-fault", lambda: client.set_ingest_fault(None)),
-            ("restore proxy config", lambda: client.set_proxy_config(mode="detect", split_dlp_enabled=True)),
-            ("disable quarantine", lambda: client.set_quarantine(False)),
+            ("restore ingest-fault", lambda: client.set_ingest_fault(orig_ingest_fault)),
+            (
+                "restore proxy config",
+                lambda: client.set_proxy_config(
+                    mode=orig_mode, split_dlp_enabled=orig_split_dlp
+                ),
+            ),
+            ("restore quarantine", lambda: client.set_quarantine(orig_quarantine)),
         ):
             try:
                 fn()

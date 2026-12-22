@@ -1,6 +1,10 @@
-# Lab 13 — Optional Remote BuildKit Worker (`ci-builders`)
+# Lab 13 — Optional Python Simulation of Remote BuildKit Worker (`ci-builders`)
 
-**Goal:** Run an optional rootless-style remote builder worker in a separate namespace (**`ci-builders`**) with **two concurrent builds**, compare runner-only vs. runner+builder Falco coverage, and discover why a **shared builder `pod_uid` alone cannot disambiguate concurrent builds** without `run_id` provenance.
+**Goal:** Run an optional rootless **Python simulation of remote BuildKit** (`worker_kind: "python-simulation"`) in a separate namespace (**`ci-builders`**) with **two concurrent builds**, compare runner-only vs. runner+builder Falco coverage, and prove why a **shared builder `pod_uid` alone cannot disambiguate concurrent builds** without `run_id` provenance.
+
+> **Scope — What Transfers vs. What Remains Untested:**
+> - **Transfers to real remote BuildKit:** the separate namespace/pod execution boundary (`ci-runners` vs `ci-builders`), runner-only Falco blind spots, and the shared-worker `pod_uid` attribution gap under concurrent builds.
+> - **Remains untested here:** BuildKit's LLB solver, containerd/overlay snapshotter and layer cache isolation, and a real gRPC/mTLS `buildkitd` daemon.
 
 ---
 
@@ -32,17 +36,24 @@ Compare **runner-only visibility** (`ci-runners`) against **runner + builder vis
 make test-buildkit
 ```
 
-`scripts/test_buildkit.py` launches two concurrent `benign-buildkit-job` submissions against `buildkit-worker.ci-builders.svc.cluster.local:1234/build`, verifies independent worker/registry receipts, and compares Falco coverage across both namespaces.
+`scripts/test_buildkit.py` runs an observer-free experiment against `buildkit-worker.ci-builders.svc.cluster.local:1234/build`:
+- Launches two concurrent `benign-buildkit-job` submissions with distinct `run_id`s (each running a per-run `/workspace/run-<run_id>/step.py` script on the worker).
+- Collects `/receipts` over a temporary **loopback `kubectl port-forward`** (`svc/buildkit-worker <free_local_port>:1234`, terminated in `finally:`) instead of `kubectl exec`, eliminating the observer effect inside the worker pod.
+- Evaluates results via the pure `evaluate_buildkit_experiment()` helper (also exercised offline with negative controls in `tests/test_offline.py`):
+  - **Monotonic overlap check:** `max(start_A, start_B) < min(end_A, end_B)` using the worker's own `time.monotonic()` clock around each child step.
+  - **Freshness & exit checks:** both runner jobs exited `0`, both worker receipts report `worker_exit_code == 0`, matching `ci-services` and worker receipts exist for both `run_id`s, and fresh Falco `CI BuildKit Worker Execution` alerts arrived after experiment start matching the worker `pod_uid` (from Downward API `WORKER_POD_UID`) and `/workspace/run-` step marker.
+
+Offline negative controls verify that `evaluate_buildkit_experiment()` fails on: (1) stale alerts from a prior run, (2) observer-only events without `/workspace/run-`, (3) sequential non-overlapping steps (`max(start_A, start_B) >= min(end_A, end_B)`), and (4) nonzero `worker_exit_code`.
 
 ---
 
 ## Expected Observations
 
-- **Two distinct `run_id`s, one shared `worker_pod` / `pod_uid`:**
-  - Both builds return distinct `run_id` values and `artifact_sha256` digests, **both executed inside the same `ci-builders` worker pod**.
+- **Two distinct `run_id`s, one shared `worker_pod` / `worker_pod_uid`:**
+  - Both builds return distinct `run_id` values, `worker_kind: "python-simulation"`, `worker_exit_code: 0`, and `artifact_sha256` digests, **both executed concurrently inside the same `ci-builders` worker pod** (`max(start_A, start_B) < min(end_A, end_B)`).
 - **Runner-only vs. Runner+Builder coverage:**
   - Watching `ci-runners` alone sees only the lightweight HTTP submission client (`benign-buildkit-job.sh`).
-  - Adding `ci_workload_container` coverage for `ci-builders` in Falco reveals builder-side execution (`CI BuildKit Worker Execution` / builder rules) — **but** every builder event carries the shared builder `pod_uid`.
+  - Adding `ci_workload_container` coverage for `ci-builders` in Falco reveals builder-side execution (`CI BuildKit Worker Execution` matching `/workspace/run-` steps, never triggered by loopback `port-forward` receipt polling) — **but** every builder event carries the shared builder `pod_uid`.
 - **Key lesson:** Pod-level attribution breaks down for multi-tenant/shared builders! To isolate and attribute concurrent builds safely in production, combine **ephemeral single-job builder pods** (or rootless isolated build sessions), **explicit `run_id` / provenance propagation**, and **cryptographic signing** (see [Lab 14](14-artifact-promotion-and-slsa.md)).
 
 ---

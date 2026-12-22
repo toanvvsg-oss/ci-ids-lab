@@ -4,6 +4,11 @@ set -eu
 STAGE="${CI_STAGE:-pr}"
 RUN_ID="${CI_RUN_ID:-none}"
 
+# Harmless per-run Falco positive control (proves live kernel -> Falco -> console path)
+POSITIVE_CONTROL_FILE="/workspace/.ci-ids-positive-control-${RUN_ID}"
+printf 'ok\n' > "${POSITIVE_CONTROL_FILE}"
+cat "${POSITIVE_CONTROL_FILE}" >/dev/null
+
 echo "[benign-noisy-build] Stage=${STAGE}: Step 1: Checking out source from allowlisted internal git mirror..."
 curl -sf \
   -H "X-Run-Id: ${RUN_ID}" \

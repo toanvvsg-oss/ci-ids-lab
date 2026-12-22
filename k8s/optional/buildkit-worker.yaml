@@ -1,14 +1,17 @@
-# Optional Remote BuildKit-Architecture Worker in `ci-builders` (Lab 13)
+# Optional Python Simulation of Remote BuildKit Worker in `ci-builders` (Lab 13)
 #
-# Runs a rootless remote build worker (UID 1000, readOnlyRootFilesystem, drop ALL)
-# in the separate `ci-builders` namespace on port 1234, matching the architectural
-# trust boundary of a shared `moby/buildkit:v0.19.0-rootless` remote daemon without
-# requiring host user-namespace / AppArmor relaxations or pulling a 250MB image.
+# Runs a rootless Python simulation of a remote BuildKit worker (UID 1000,
+# readOnlyRootFilesystem, drop ALL) in the separate `ci-builders` namespace on
+# port 1234. It models the multi-tenant namespace/pod trust boundary of a shared
+# remote builder (where concurrent runs share one `worker_pod_uid`) without
+# claiming to run a real BuildKit LLB solver, containerd/overlay snapshotter, or
+# gRPC/mTLS daemon.
 #
-# Each `POST /build` receives a build context + `run_id`, executes build steps as
-# child processes inside `/workspace/builds/<run_id>` (observable by Falco when
-# `ci-builders` is in scope), uploads a receipt to `ci-services`, and returns
-# `worker_pod`, `worker_pod_uid`, `run_id`, and `artifact_sha256`.
+# Each `POST /build` receives `run_id`, optional `work_duration_s` (default 2.0,
+# capped <= 10.0), optional `command`, and optional `fail_exit_code`, writes
+# `/workspace/run-<run_id>/step.py`, runs it as a child process (observable by
+# Falco when `ci-builders` is in scope), records monotonic `start_mono`/`end_mono`
+# on the worker clock, stores a receipt in `/receipts`, and returns the receipt.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -35,14 +38,16 @@ data:
     import re
     import subprocess
     import threading
+    import time
     import urllib.request
     from collections import deque
     from datetime import datetime, timezone
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from pathlib import Path
 
+    WORKER_KIND = "python-simulation"
     POD_NAME = os.getenv("POD_NAME", "buildkit-worker")
-    POD_UID = os.getenv("POD_UID", "unknown")
+    POD_UID = os.getenv("WORKER_POD_UID") or os.getenv("POD_UID") or "unknown"
     POD_NAMESPACE = os.getenv("POD_NAMESPACE", "ci-builders")
     CI_SERVICES_URL = os.getenv(
         "CI_SERVICES_URL", "http://ci-services.ci-system.svc.cluster.local:8000"
@@ -62,12 +67,20 @@ data:
         return cleaned[:64] or "none"
 
 
-    def post_ci_receipt(run_id: str, repo: str, artifact_sha256: str, stdout: str) -> None:
+    def post_ci_receipt(
+        run_id: str,
+        repo: str,
+        artifact_sha256: str,
+        stdout: str,
+        worker_exit_code: int,
+    ) -> None:
         payload = {
             "artifact": f"{repo}-buildkit-{safe_slug(run_id)}.tar.gz",
             "run_id": run_id,
+            "worker_kind": WORKER_KIND,
             "worker_pod": POD_NAME,
             "worker_pod_uid": POD_UID,
+            "worker_exit_code": worker_exit_code,
             "artifact_sha256": artifact_sha256,
             "content": f"buildkit_output={stdout.strip()[:120]}",
         }
@@ -103,6 +116,7 @@ data:
                     200,
                     {
                         "status": "ok",
+                        "worker_kind": WORKER_KIND,
                         "worker_pod": POD_NAME,
                         "worker_pod_uid": POD_UID,
                         "namespace": POD_NAMESPACE,
@@ -114,7 +128,16 @@ data:
             if self.path.startswith("/receipts"):
                 with receipts_lock:
                     items = list(receipts)
-                self._send_json(200, {"count": len(items), "items": items})
+                self._send_json(
+                    200,
+                    {
+                        "worker_kind": WORKER_KIND,
+                        "worker_pod": POD_NAME,
+                        "worker_pod_uid": POD_UID,
+                        "count": len(items),
+                        "items": items,
+                    },
+                )
                 return
             self._send_json(404, {"detail": "not found"})
 
@@ -134,66 +157,102 @@ data:
                 body.get("run_id") or self.headers.get("X-Run-Id") or "none"
             ).strip()
             repo = str(body.get("repo") or "payments-api").strip()
-            commands = body.get("commands") or ["python3 -c 'print(42)'"]
-            if not isinstance(commands, list):
-                commands = ["python3 -c 'print(42)'"]
+            command = str(body.get("command") or "benign-buildkit-step").strip()[:120]
 
-            build_dir = Path("/workspace/builds") / safe_slug(run_id)
-            build_dir.mkdir(parents=True, exist_ok=True)
-            (build_dir / "context.json").write_text(
-                json.dumps({"run_id": run_id, "repo": repo, "ts": utc_now()}),
+            try:
+                work_duration_s = float(body.get("work_duration_s", 2.0))
+            except (TypeError, ValueError):
+                work_duration_s = 2.0
+            work_duration_s = max(0.0, min(10.0, work_duration_s))
+
+            try:
+                fail_exit_code = int(body.get("fail_exit_code") or 0)
+            except (TypeError, ValueError):
+                fail_exit_code = 0
+
+            run_dir = Path(f"/workspace/run-{safe_slug(run_id)}")
+            run_dir.mkdir(parents=True, exist_ok=True)
+            (run_dir / "context.json").write_text(
+                json.dumps(
+                    {
+                        "run_id": run_id,
+                        "repo": repo,
+                        "command": command,
+                        "work_duration_s": work_duration_s,
+                        "worker_kind": WORKER_KIND,
+                        "ts": utc_now(),
+                    }
+                ),
                 encoding="utf-8",
             )
 
-            outputs = []
-            exit_code = 0
-            # Run up to 2 benign build commands as child processes inside ci-builders
-            for cmd in commands[:2]:
-                proc = subprocess.run(
-                    ["/bin/sh", "-c", str(cmd)],
-                    cwd=str(build_dir),
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                )
-                outputs.append(proc.stdout.strip())
-                if proc.returncode != 0:
-                    exit_code = proc.returncode
-                    break
+            step_script = run_dir / "step.py"
+            step_code = (
+                "import hashlib, json, sys, time\n"
+                f"RUN_ID = {run_id!r}\n"
+                f"REPO = {repo!r}\n"
+                f"COMMAND = {command!r}\n"
+                f"WORK_DURATION_S = {work_duration_s!r}\n"
+                f"FAIL_EXIT_CODE = {fail_exit_code!r}\n"
+                "if WORK_DURATION_S > 0:\n"
+                "    time.sleep(WORK_DURATION_S)\n"
+                "digest = hashlib.sha256(f'{RUN_ID}:{REPO}:{COMMAND}:42'.encode()).hexdigest()\n"
+                "print(json.dumps({'run_id': RUN_ID, 'repo': REPO, 'result': 42, 'step_digest': digest}))\n"
+                "if FAIL_EXIT_CODE != 0:\n"
+                "    sys.exit(FAIL_EXIT_CODE)\n"
+            )
+            step_script.write_text(step_code, encoding="utf-8")
 
-            combined_out = "\n".join(outputs).strip()
-            artifact_payload = f"{run_id}:{repo}:{combined_out}".encode("utf-8")
+            start_mono = time.monotonic()
+            proc = subprocess.run(
+                ["python3", str(step_script)],
+                cwd=str(run_dir),
+                capture_output=True,
+                text=True,
+                timeout=max(15.0, work_duration_s + 10.0),
+            )
+            end_mono = time.monotonic()
+            duration_s = round(max(0.0, end_mono - start_mono), 4)
+            worker_exit_code = proc.returncode
+
+            combined_out = proc.stdout.strip()
+            artifact_payload = (
+                f"{run_id}:{repo}:{combined_out}:{worker_exit_code}".encode("utf-8")
+            )
             artifact_sha256 = hashlib.sha256(artifact_payload).hexdigest()
-            (build_dir / "artifact.sha256").write_text(artifact_sha256, encoding="utf-8")
+            (run_dir / "artifact.sha256").write_text(artifact_sha256, encoding="utf-8")
 
             receipt = {
-                "timestamp": utc_now(),
                 "run_id": run_id,
                 "repo": repo,
                 "worker_pod": POD_NAME,
                 "worker_pod_uid": POD_UID,
+                "worker_kind": WORKER_KIND,
                 "namespace": POD_NAMESPACE,
+                "step_script": str(step_script),
+                "start_mono": round(start_mono, 6),
+                "end_mono": round(end_mono, 6),
+                "duration_s": duration_s,
+                "worker_exit_code": worker_exit_code,
+                "exit_code": worker_exit_code,
                 "artifact_sha256": artifact_sha256,
-                "exit_code": exit_code,
+                "timestamp": utc_now(),
             }
             with receipts_lock:
                 receipts.appendleft(receipt)
 
-            post_ci_receipt(run_id, repo, artifact_sha256, combined_out)
-            self._send_json(
-                200,
-                {
-                    "status": "built",
-                    "worker_pod": POD_NAME,
-                    "worker_pod_uid": POD_UID,
-                    "namespace": POD_NAMESPACE,
-                    "run_id": run_id,
-                    "repo": repo,
-                    "artifact_sha256": artifact_sha256,
-                    "stdout": combined_out,
-                    "exit_code": exit_code,
-                },
-            )
+            if worker_exit_code == 0:
+                post_ci_receipt(
+                    run_id, repo, artifact_sha256, combined_out, worker_exit_code
+                )
+
+            http_status = 200 if worker_exit_code == 0 else 500
+            response_body = dict(receipt)
+            response_body["status"] = "built" if worker_exit_code == 0 else "failed"
+            response_body["stdout"] = combined_out
+            if proc.stderr.strip():
+                response_body["stderr"] = proc.stderr.strip()
+            self._send_json(http_status, response_body)
 
 
     if __name__ == "__main__":
@@ -239,6 +298,10 @@ spec:
                 fieldRef:
                   fieldPath: metadata.name
             - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: WORKER_POD_UID
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.uid

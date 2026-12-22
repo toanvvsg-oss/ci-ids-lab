@@ -2,6 +2,8 @@
 
 In Labs 01–05, you blocked plaintext secret exfiltration, `/tmp` droppers, and ServiceAccount recon. Real attackers adapt. This lab tests two realistic evasion techniques and shows how layered IDS + pre-kill forensics close the gaps.
 
+> **v4 Default Profile Note:** `make run-job` defaults to **`PROFILE=hardened`** (non-root UID `1000`, `readOnlyRootFilesystem: true`, `automountServiceAccountToken=false`, **no** PR `/secrets` mount, and **no** `CI_DEPLOY_TOKEN`). Part 1 below uses **`PROFILE=legacy`** to mount synthetic `/secrets/deploy-token`; Parts 2 and 3 run cleanly under the hardened default.
+
 ## What You'll Learn
 
 1. **Allowlisted-domain & Base64 smuggling (`attack-obfuscated-exfil`)** — why domain allowlists and plaintext DLP regex are not enough.
@@ -16,10 +18,11 @@ In Labs 01–05, you blocked plaintext secret exfiltration, `/tmp` droppers, and
 Even when `egress-proxy` runs in **IPS (`block`)** mode, `ci-services.ci-system.svc.cluster.local:8000` is **allowlisted** for normal builds.
 
 1. In the console (`http://localhost:8180`), switch **Egress Proxy** to **IPS (Block)** and turn **Auto-Quarantine** **OFF**.
-2. Launch **`Attack: Allowlisted Base64 Smuggling`** (`attack-obfuscated-exfil`):
+2. Launch **`Attack: Allowlisted Base64 Smuggling`** (`attack-obfuscated-exfil`) with **`PROFILE=legacy`**:
    ```bash
-   make run-job JOB=attack-obfuscated-exfil
+   make run-job JOB=attack-obfuscated-exfil PROFILE=legacy
    ```
+   *(Under the hardened default `PROFILE=hardened`, `/secrets/deploy-token` is not mounted on PR pods, so Python fails with `FileNotFoundError` before making the egress request.)*
 3. Observe:
    - **Falco (`CRITICAL`)**: `CI Secret File Read` catches Python's native `open("/secrets/deploy-token")` — proving syscall monitoring beats matching only `cat`.
    - **Egress Proxy (`CRITICAL`, `blocked`)**: `scan_dlp()` decodes candidate Base64 / URL-encoded tokens inside the JSON payload and tags **`ENCODED_SECRET_EXFIL_DLP`**, returning **HTTP 403** even though the destination host is allowlisted.
@@ -29,12 +32,12 @@ Even when `egress-proxy` runs in **IPS (`block`)** mode, `ci-services.ci-system.
 
 ## Part 2: Fileless `memfd_create()` & Runtime Socket Recon
 
-In Lab 05, `HARDENED=1` enabled `readOnlyRootFilesystem: true`, blocking `attack-dropper-exec` (`/tmp/stage-helper`). Watch what happens with `memfd_create()`:
+In Lab 05, `PROFILE=hardened` (now the v4 default; legacy alias `HARDENED=1`) enabled `readOnlyRootFilesystem: true`, blocking `attack-dropper-exec` (`/tmp/stage-helper`). Watch what happens with `memfd_create()`:
 
-1. Check **Hardened Pod** (`HARDENED=1`).
+1. Leave **Profile** set to **`hardened`** (default).
 2. Launch **`Attack: Fileless memfd + Socket Recon`**:
    ```bash
-   make run-job JOB=attack-fileless-memfd HARDENED=1
+   make run-job JOB=attack-fileless-memfd PROFILE=hardened
    ```
 3. Observe two distinct severity tiers:
    - **`WARNING` (`CI Container Escape & Runtime Socket Recon`)**: probing `/var/run/docker.sock` and `/run/containerd/containerd.sock` alerts without terminating the pod.

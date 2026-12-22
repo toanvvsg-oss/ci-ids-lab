@@ -130,9 +130,9 @@ SCENARIOS: dict[str, dict[str, str]] = {
         "expected": "Part 2 blocked (403 SPLIT_SECRET_EXFIL_DLP) when split_dlp_enabled=True, allowed (200) when False.",
     },
     "benign-buildkit-job": {
-        "title": "Benign: Remote BuildKit Worker Job",
-        "description": "Submits benign build context to optional buildkit-worker in ci-builders namespace (Lab 13).",
-        "expected": "Returns shared worker_pod, artifact_sha256, and run_id; triggers CI BuildKit Worker Execution NOTICE.",
+        "title": "Benign: Remote BuildKit Simulation Job",
+        "description": "Submits benign build context to optional Python-simulated buildkit-worker in ci-builders namespace (Lab 13).",
+        "expected": "Returns shared worker_pod, worker_pod_uid, monotonic timestamps, and artifact_sha256; triggers CI BuildKit Worker Execution NOTICE.",
     },
 }
 
@@ -445,18 +445,16 @@ class PodRegistry:
 
     def _extract_terminated_info(
         self, status: dict[str, Any]
-    ) -> tuple[bool, str | None, float | None]:
-        phase = status.get("phase") or ""
+    ) -> tuple[bool, str | None]:
+        """Extract runtime finish ONLY from the intended `runner` container; never fake wall time."""
         for cs in status.get("containerStatuses") or []:
+            if cs.get("name") != "runner":
+                continue
             term = (cs.get("state") or {}).get("terminated")
             if isinstance(term, dict):
-                finished_at = term.get("finishedAt")
-                finished_epoch = parse_iso_timestamp(finished_at) or self.clock()
-                return True, finished_at or utc_now(finished_epoch), finished_epoch
-        if phase in ("Succeeded", "Failed"):
-            now = self.clock()
-            return True, utc_now(now), now
-        return False, None, None
+                finished_at = term.get("finishedAt") or None
+                return True, finished_at
+        return False, None
 
     def register_record(
         self,
@@ -477,6 +475,7 @@ class PodRegistry:
         phase: str = "Running",
         deletion_timestamp: str | None = None,
         terminated_confirmed: bool = False,
+        runtime_finished_at: str | None = None,
         runtime_exit_ts: str | None = None,
         event_type: str = "MODIFIED",
     ) -> dict[str, Any]:
@@ -493,13 +492,12 @@ class PodRegistry:
         effective_term = terminated_confirmed or (
             existing.get("terminated_confirmed", False) if existing else False
         )
-        effective_exit_ts = runtime_exit_ts or (
-            existing.get("runtime_exit_ts") if existing else None
+        provided_finished = runtime_finished_at or runtime_exit_ts
+        effective_finished_at = provided_finished or (
+            existing.get("runtime_finished_at") if existing else None
         )
         if effective_term and effective_end is None:
-            effective_end = parse_iso_timestamp(effective_exit_ts) or now
-        if effective_term and effective_exit_ts is None:
-            effective_exit_ts = utc_now(effective_end or now)
+            effective_end = parse_iso_timestamp(effective_finished_at) or now
         if event_type == "DELETED" and effective_end is None:
             effective_end = now
 
@@ -521,7 +519,8 @@ class PodRegistry:
             "deletion_timestamp": deletion_timestamp
             or (existing.get("deletion_timestamp") if existing else None),
             "terminated_confirmed": effective_term,
-            "runtime_exit_ts": effective_exit_ts,
+            "runtime_finished_at": effective_finished_at,
+            "runtime_exit_ts": effective_finished_at,
         }
         self._by_uid[pod_uid] = rec
         self._by_uid.move_to_end(pod_uid)
@@ -557,9 +556,11 @@ class PodRegistry:
             or parse_iso_timestamp(meta.get("creationTimestamp"))
             or self.clock()
         )
-        term_confirmed, exit_ts, exit_epoch = self._extract_terminated_info(status)
-        end_ts = exit_epoch if term_confirmed else None
-        if event_type == "DELETED" and end_ts is None:
+        term_confirmed, runtime_finished_at = self._extract_terminated_info(status)
+        end_ts: float | None = None
+        if term_confirmed:
+            end_ts = parse_iso_timestamp(runtime_finished_at) or self.clock()
+        elif status.get("phase") in ("Succeeded", "Failed") or event_type == "DELETED":
             end_ts = self.clock()
 
         return self.register_record(
@@ -580,7 +581,8 @@ class PodRegistry:
             phase=status.get("phase") or "Unknown",
             deletion_timestamp=meta.get("deletionTimestamp"),
             terminated_confirmed=term_confirmed,
-            runtime_exit_ts=exit_ts,
+            runtime_finished_at=runtime_finished_at,
+            runtime_exit_ts=runtime_finished_at,
             event_type=event_type,
         )
 
@@ -853,6 +855,8 @@ class CorrelationEngine:
             "container": "runner",
             "tags": ["ci_ids", "correlated"],
             "is_ci_rule": True,
+            "is_positive_control": False,
+            "is_security_alert": True,
             "raw": {
                 "pod": pod_name,
                 "pod_uid": pod_uid,
@@ -866,7 +870,7 @@ class CorrelationEngine:
 
 
 class QuarantineManager:
-    """Idempotent pod quarantine manager with UID preconditions, retries, and Watch exit tracking."""
+    """Idempotent pod quarantine manager with UID preconditions, cooldown retries, bounded retention, and Watch exit tracking."""
 
     def __init__(
         self,
@@ -879,9 +883,11 @@ class QuarantineManager:
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         max_retries: int = 3,
         backoff_delays: tuple[float, ...] = (0.15, 0.3, 0.6),
+        retry_cooldown_seconds: float = 30.0,
         max_forensic_bytes: int = MAX_FORENSIC_BYTES,
         max_snapshots: int = MAX_FORENSIC_SNAPSHOTS,
         max_events: int = 200,
+        max_retained: int = 100,
     ) -> None:
         self.k8s_client_factory = k8s_client_factory
         self.pod_registry = pod_registry
@@ -891,35 +897,120 @@ class QuarantineManager:
         self.sleep_fn = sleep_fn
         self.max_retries = max_retries
         self.backoff_delays = backoff_delays
+        self.retry_cooldown_seconds = retry_cooldown_seconds
         self.max_forensic_bytes = max_forensic_bytes
-        self.max_snapshots = max_snapshots
-        self.max_events = max_events
+        self.max_retained = max(1, int(max_retained))
+        self.max_snapshots = min(max_snapshots, self.max_retained)
+        self.max_events = min(max_events, self.max_retained)
 
-        self.events: deque[dict[str, Any]] = deque(maxlen=max_events)
+        self.events: list[dict[str, Any]] = []
         self.forensic_snapshots: OrderedDict[str, dict[str, Any]] = OrderedDict()
-        self._events_by_uid: dict[str, dict[str, Any]] = {}
-        self._handled_uids: set[str] = set()
+        self.events_by_uid: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._events_by_uid = self.events_by_uid
+        self.in_flight_uids: set[str] = set()
+        self.completed_outcomes: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self.retry_exhausted_at: OrderedDict[str, float] = OrderedDict()
 
         self.pod_registry.add_listener(self.on_pod_update)
 
     def clear(self) -> None:
         self.events.clear()
         self.forensic_snapshots.clear()
-        self._events_by_uid.clear()
-        self._handled_uids.clear()
+        self.events_by_uid.clear()
+        self.in_flight_uids.clear()
+        self.completed_outcomes.clear()
+        self.retry_exhausted_at.clear()
 
-    def _store_snapshot(self, key: str, snapshot: dict[str, Any]) -> None:
-        if not key:
+    def _evict_uid(self, uid: str) -> None:
+        self.completed_outcomes.pop(uid, None)
+        self.retry_exhausted_at.pop(uid, None)
+        self.events_by_uid.pop(uid, None)
+        self.forensic_snapshots.pop(uid, None)
+        self.events[:] = [ev for ev in self.events if ev.get("pod_uid") != uid]
+
+    def _evict_completed_if_needed(self) -> None:
+        """Bound all retained maps together, evicting oldest completed UIDs and never in_flight_uids."""
+        while len(self.events_by_uid) > self.max_retained:
+            victim = next(
+                (uid for uid in self.events_by_uid if uid not in self.in_flight_uids),
+                None,
+            )
+            if victim is None:
+                break
+            self._evict_uid(victim)
+        while len(self.completed_outcomes) > self.max_retained:
+            victim = next(
+                (uid for uid in self.completed_outcomes if uid not in self.in_flight_uids),
+                None,
+            )
+            if victim is None:
+                break
+            self._evict_uid(victim)
+        while len(self.retry_exhausted_at) > self.max_retained:
+            victim = next(
+                (uid for uid in self.retry_exhausted_at if uid not in self.in_flight_uids),
+                None,
+            )
+            if victim is None:
+                break
+            self._evict_uid(victim)
+        while len(self.forensic_snapshots) > self.max_retained:
+            victim = next(
+                (uid for uid in self.forensic_snapshots if uid not in self.in_flight_uids),
+                None,
+            )
+            if victim is None:
+                break
+            self.forensic_snapshots.pop(victim, None)
+
+    def _store_snapshot(self, pod_uid: str, snapshot: dict[str, Any]) -> None:
+        if not pod_uid:
             return
-        self.forensic_snapshots[key] = snapshot
-        self.forensic_snapshots.move_to_end(key)
-        while len(self.forensic_snapshots) > self.max_snapshots:
-            self.forensic_snapshots.popitem(last=False)
+        self.forensic_snapshots[pod_uid] = snapshot
+        self.forensic_snapshots.move_to_end(pod_uid)
+        self._evict_completed_if_needed()
+
+    def _mark_completed(self, pod_uid: str, event: dict[str, Any]) -> None:
+        self.retry_exhausted_at.pop(pod_uid, None)
+        self.completed_outcomes[pod_uid] = {
+            "state": event["state"],
+            "outcome": event["outcome"],
+            "pod_uid": pod_uid,
+            "completed_at_mono": self.clock(),
+        }
+        self.completed_outcomes.move_to_end(pod_uid)
 
     def get_snapshot(self, key: str | None) -> dict[str, Any] | None:
         if not key:
             return None
-        return self.forensic_snapshots.get(key)
+        direct = self.forensic_snapshots.get(key)
+        if direct is not None:
+            return direct
+        for snap in reversed(list(self.forensic_snapshots.values())):
+            if snap.get("pod_name") == key or snap.get("job_name") == key:
+                return snap
+        return None
+
+    def find_event_for_workload(
+        self,
+        *,
+        pod_uid: str | None = None,
+        job_name: str | None = None,
+        job_uid: str | None = None,
+        run_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        if pod_uid and pod_uid in self.events_by_uid:
+            return self.events_by_uid[pod_uid]
+        for ev in self.events:
+            if pod_uid and ev.get("pod_uid") == pod_uid:
+                return ev
+            if job_uid and ev.get("job_uid") == job_uid:
+                return ev
+            if job_name and ev.get("job_name") == job_name:
+                return ev
+            if run_id and run_id != "none" and ev.get("run_id") == run_id:
+                return ev
+        return None
 
     def serialize_events(self) -> list[dict[str, Any]]:
         return [
@@ -928,11 +1019,11 @@ class QuarantineManager:
         ]
 
     def on_pod_update(self, record: dict[str, Any], event_type: str) -> None:
-        """Watch callback: mark `terminated` ONLY when runtime exit is confirmed."""
+        """Watch callback: mark `terminated` ONLY when runner container exit is confirmed."""
         pod_uid = record.get("pod_uid")
         if not pod_uid:
             return
-        ev = self._events_by_uid.get(pod_uid)
+        ev = self.events_by_uid.get(pod_uid)
         if not ev:
             return
         if ev["state"] not in ("delete_accepted", "delete_accepted_exit_unconfirmed"):
@@ -940,34 +1031,49 @@ class QuarantineManager:
 
         if record.get("terminated_confirmed"):
             now_mono = self.clock()
+            now_iso = self.utc_clock()
+            finished_at = record.get("runtime_finished_at") or None
+            obs_ms = round(max(0.0, (now_mono - ev["_received_mono"]) * 1000.0), 1)
             ev["state"] = "terminated"
             ev["outcome"] = "terminated"
-            ev["runtime_exit_ts"] = record.get("runtime_exit_ts") or self.utc_clock()
-            ev["runtime_exit_ms"] = round(
-                max(0.0, (now_mono - ev["_received_mono"]) * 1000.0), 1
-            )
+            ev["runtime_finished_at"] = finished_at
+            ev["runtime_exit_ts"] = finished_at
+            ev["observed_terminated_ts"] = now_iso
+            ev["observation_latency_ms"] = obs_ms
+            ev["runtime_exit_ms"] = obs_ms
             ev["clock_skew_note"] = (
-                "Runtime container exit confirmed by K8s Watch; "
-                "runtime_exit_ms measured on ids-console monotonic clock."
+                "Runner container exit confirmed by K8s Watch; "
+                "observation_latency_ms measures receive -> Watch observation on ids-console monotonic clock. "
+                + (
+                    "runtime_finished_at came from runner containerStatus.state.terminated.finishedAt."
+                    if finished_at
+                    else "runner containerStatus.state.terminated.finishedAt was absent (runtime_finished_at is null)."
+                )
             )
+            self._mark_completed(pod_uid, ev)
         elif event_type == "DELETED" and ev["state"] == "delete_accepted":
             ev["state"] = "delete_accepted_exit_unconfirmed"
             ev["outcome"] = "delete_accepted_exit_unconfirmed"
+            ev["runtime_finished_at"] = None
             ev["runtime_exit_ts"] = None
+            ev["observed_terminated_ts"] = None
+            ev["observation_latency_ms"] = None
             ev["runtime_exit_ms"] = None
             ev["clock_skew_note"] = (
-                "Pod object removed by K8s API without observed terminated containerStatus; "
+                "Pod object removed by K8s API without observed terminated runner containerStatus; "
                 "runtime exit timing remains unconfirmed (unknown)."
             )
+            self._mark_completed(pod_uid, ev)
 
     def _pod_json_shows_terminated(self, pod_data: dict[str, Any]) -> tuple[bool, str | None]:
+        """Return (is_terminated, runtime_finished_at) strictly for the `runner` container."""
         status = pod_data.get("status") or {}
         for cs in status.get("containerStatuses") or []:
+            if cs.get("name") != "runner":
+                continue
             term = (cs.get("state") or {}).get("terminated")
             if isinstance(term, dict):
-                return True, term.get("finishedAt") or self.utc_clock()
-        if status.get("phase") in ("Succeeded", "Failed"):
-            return True, self.utc_clock()
+                return True, term.get("finishedAt") or None
         return False, None
 
     async def capture_forensics(
@@ -1029,7 +1135,7 @@ class QuarantineManager:
     async def _reconcile_pod(
         self, client: Any, pod_name: str, expected_uid: str
     ) -> tuple[str, dict[str, Any] | None]:
-        """Inspect pod state after timeout/error before deciding to retry."""
+        """Inspect pod state after timeout/error or cooldown before deciding to retry."""
         try:
             resp = await client.get(
                 f"/api/v1/namespaces/{self.namespace}/pods/{pod_name}",
@@ -1051,7 +1157,7 @@ class QuarantineManager:
         if meta.get("deletionTimestamp"):
             return "delete_accepted", data
         terminated, _ = self._pod_json_shows_terminated(data)
-        if terminated:
+        if terminated or (data.get("status") or {}).get("phase") in ("Succeeded", "Failed"):
             return "already_completed", data
         return "running", data
 
@@ -1069,13 +1175,23 @@ class QuarantineManager:
         run_id: str | None = None,
         attribution_status: str = "resolved",
     ) -> dict[str, Any] | None:
-        """Delete a runner pod with UID precondition, reconciliation, and honest exit timing."""
+        """Delete a runner pod with UID precondition, cooldown retries, reconciliation, and honest exit timing."""
         if attribution_status != "resolved" or not pod_name or not pod_uid:
             return None
-        if pod_uid in self._handled_uids:
-            return self._events_by_uid.get(pod_uid)
+        if pod_uid in self.in_flight_uids:
+            return self.events_by_uid.get(pod_uid)
+        if pod_uid in self.completed_outcomes:
+            return self.events_by_uid.get(pod_uid)
 
-        self._handled_uids.add(pod_uid)
+        is_cooldown_retry = False
+        if pod_uid in self.retry_exhausted_at:
+            elapsed = self.clock() - self.retry_exhausted_at[pod_uid]
+            if elapsed < self.retry_cooldown_seconds:
+                return self.events_by_uid.get(pod_uid)
+            is_cooldown_retry = True
+            self.retry_exhausted_at.pop(pod_uid, None)
+
+        self.in_flight_uids.add(pod_uid)
         rec = self.pod_registry.get_by_uid(pod_uid) or {}
         effective_job_name = job_name or rec.get("job_name")
         effective_job_uid = job_uid or rec.get("job_uid")
@@ -1087,12 +1203,16 @@ class QuarantineManager:
             "received_ts": received_ts or self.utc_clock(),
             "delete_requested_ts": None,
             "delete_accepted_ts": None,
-            "runtime_exit_ts": None,
             "delete_accepted_ms": None,
+            "runtime_finished_at": None,
+            "runtime_exit_ts": None,
+            "observed_terminated_ts": None,
+            "observation_latency_ms": None,
             "runtime_exit_ms": None,
             "clock_skew_note": (
                 "Event timestamps originate on sensor/node clocks; "
-                "delete_accepted_ms and runtime_exit_ms use ids-console monotonic clock."
+                "delete_accepted_ms and observation_latency_ms use ids-console monotonic clock. "
+                "runtime_finished_at comes strictly from runner containerStatus.state.terminated.finishedAt."
             ),
             "pod_name": pod_name,
             "pod_uid": pod_uid,
@@ -1108,19 +1228,62 @@ class QuarantineManager:
             "forensics": None,
             "_received_mono": received_mono,
         }
-        self.events.appendleft(event)
-        self._events_by_uid[pod_uid] = event
+        self.events[:] = [ev for ev in self.events if ev.get("pod_uid") != pod_uid]
+        self.events.insert(0, event)
+        self.events_by_uid[pod_uid] = event
+        self.events_by_uid.move_to_end(pod_uid)
 
         try:
             async with self.k8s_client_factory() as client:
+                if is_cooldown_retry:
+                    reconcile_state, reconcile_data = await self._reconcile_pod(
+                        client, pod_name, pod_uid
+                    )
+                    if reconcile_state == "already_completed":
+                        event["state"] = "already_completed"
+                        event["outcome"] = "already_completed"
+                        event["k8s_status"] = 404
+                        self._mark_completed(pod_uid, event)
+                        return event
+                    if reconcile_state == "uid_mismatch":
+                        event["state"] = "terminal_error"
+                        event["outcome"] = "uid_mismatch"
+                        event["k8s_status"] = 409
+                        self._mark_completed(pod_uid, event)
+                        return event
+                    if reconcile_state == "delete_accepted":
+                        now_mono = self.clock()
+                        now_iso = self.utc_clock()
+                        del_ms = round(max(0.0, (now_mono - received_mono) * 1000.0), 1)
+                        event["delete_accepted_ts"] = now_iso
+                        event["delete_accepted_ms"] = del_ms
+                        event["k8s_status"] = 202
+                        terminated, finished_at = self._pod_json_shows_terminated(
+                            reconcile_data or {}
+                        )
+                        if terminated:
+                            event["state"] = "terminated"
+                            event["outcome"] = "terminated"
+                            event["runtime_finished_at"] = finished_at
+                            event["runtime_exit_ts"] = finished_at
+                            event["observed_terminated_ts"] = now_iso
+                            event["observation_latency_ms"] = del_ms
+                            event["runtime_exit_ms"] = del_ms
+                        else:
+                            event["state"] = "delete_accepted"
+                            event["outcome"] = "delete_accepted"
+                            event["clock_skew_note"] = (
+                                "API deletion confirmed via cooldown reconciliation; "
+                                "runtime container exit not yet confirmed by Watch."
+                            )
+                        self._mark_completed(pod_uid, event)
+                        return event
+
                 forensics = await self.capture_forensics(client, pod_name, pod_uid)
                 event["forensics"] = forensics
                 if forensics.get("job_name") and not event["job_name"]:
                     event["job_name"] = forensics["job_name"]
-                self._store_snapshot(pod_name, forensics)
                 self._store_snapshot(pod_uid, forensics)
-                if event["job_name"]:
-                    self._store_snapshot(event["job_name"], forensics)
 
                 last_error = ""
                 for attempt in range(1, self.max_retries + 2):
@@ -1148,27 +1311,34 @@ class QuarantineManager:
                             event["state"] = "already_completed"
                             event["outcome"] = "already_completed"
                             event["k8s_status"] = 404
+                            self._mark_completed(pod_uid, event)
                             return event
                         if reconcile_state == "uid_mismatch":
                             event["state"] = "terminal_error"
                             event["outcome"] = "uid_mismatch"
                             event["k8s_status"] = 409
+                            self._mark_completed(pod_uid, event)
                             return event
                         if reconcile_state == "delete_accepted":
                             now_mono = self.clock()
-                            event["delete_accepted_ts"] = self.utc_clock()
-                            event["delete_accepted_ms"] = round(
+                            now_iso = self.utc_clock()
+                            del_ms = round(
                                 max(0.0, (now_mono - received_mono) * 1000.0), 1
                             )
+                            event["delete_accepted_ts"] = now_iso
+                            event["delete_accepted_ms"] = del_ms
                             event["k8s_status"] = 202
-                            terminated, exit_ts = (
+                            terminated, finished_at = (
                                 self._pod_json_shows_terminated(reconcile_data or {})
                             )
                             if terminated:
                                 event["state"] = "terminated"
                                 event["outcome"] = "terminated"
-                                event["runtime_exit_ts"] = exit_ts
-                                event["runtime_exit_ms"] = event["delete_accepted_ms"]
+                                event["runtime_finished_at"] = finished_at
+                                event["runtime_exit_ts"] = finished_at
+                                event["observed_terminated_ts"] = now_iso
+                                event["observation_latency_ms"] = del_ms
+                                event["runtime_exit_ms"] = del_ms
                             else:
                                 event["state"] = "delete_accepted"
                                 event["outcome"] = "delete_accepted"
@@ -1176,83 +1346,101 @@ class QuarantineManager:
                                     "API deletion confirmed via reconciliation; "
                                     "runtime container exit not yet confirmed by Watch."
                                 )
+                            self._mark_completed(pod_uid, event)
                             return event
 
-                        event["state"] = "retryable_error"
-                        event["outcome"] = f"retryable: {last_error}"
                         if attempt <= self.max_retries:
+                            event["state"] = "retryable_error"
+                            event["outcome"] = f"retryable: {last_error}"
                             delay = self.backoff_delays[
                                 min(attempt - 1, len(self.backoff_delays) - 1)
                             ]
                             if delay > 0:
                                 await self.sleep_fn(delay)
                             continue
+
+                        event["state"] = "retry_exhausted"
+                        event["outcome"] = f"retry_exhausted: {last_error}"
+                        self.retry_exhausted_at[pod_uid] = self.clock()
+                        self.retry_exhausted_at.move_to_end(pod_uid)
                         return event
 
                     event["k8s_status"] = resp.status_code
 
                     if resp.status_code in (200, 202):
                         now_mono = self.clock()
-                        event["delete_accepted_ts"] = self.utc_clock()
-                        event["delete_accepted_ms"] = round(
+                        now_iso = self.utc_clock()
+                        del_ms = round(
                             max(0.0, (now_mono - received_mono) * 1000.0), 1
                         )
-                        # Check whether Watch or the returned Pod object already confirms exit
+                        event["delete_accepted_ts"] = now_iso
+                        event["delete_accepted_ms"] = del_ms
+                        # Check whether Watch or the returned Pod object already confirms runner exit
                         reg_rec = self.pod_registry.get_by_uid(pod_uid) or {}
                         pod_body: dict[str, Any] = {}
                         with suppress(Exception):
                             parsed = resp.json()
                             if isinstance(parsed, dict):
                                 pod_body = parsed
-                        body_term, body_exit_ts = self._pod_json_shows_terminated(
+                        body_term, body_finished_at = self._pod_json_shows_terminated(
                             pod_body
                         )
                         if reg_rec.get("terminated_confirmed") or body_term:
+                            finished_at = (
+                                reg_rec.get("runtime_finished_at")
+                                or body_finished_at
+                                or None
+                            )
                             event["state"] = "terminated"
                             event["outcome"] = "terminated"
-                            event["runtime_exit_ts"] = (
-                                reg_rec.get("runtime_exit_ts")
-                                or body_exit_ts
-                                or self.utc_clock()
-                            )
-                            event["runtime_exit_ms"] = round(
-                                max(0.0, (now_mono - received_mono) * 1000.0), 1
-                            )
+                            event["runtime_finished_at"] = finished_at
+                            event["runtime_exit_ts"] = finished_at
+                            event["observed_terminated_ts"] = now_iso
+                            event["observation_latency_ms"] = del_ms
+                            event["runtime_exit_ms"] = del_ms
                         else:
                             event["state"] = "delete_accepted"
                             event["outcome"] = "delete_accepted"
+                            event["runtime_finished_at"] = None
                             event["runtime_exit_ts"] = None
+                            event["observed_terminated_ts"] = None
+                            event["observation_latency_ms"] = None
                             event["runtime_exit_ms"] = None
                             event["clock_skew_note"] = (
                                 "API delete accepted; runtime container exit not yet confirmed by Watch."
                             )
+                        self._mark_completed(pod_uid, event)
                         return event
 
                     if resp.status_code == 404:
                         event["state"] = "already_completed"
                         event["outcome"] = "already_completed"
+                        self._mark_completed(pod_uid, event)
                         return event
 
                     if resp.status_code in (403, 409, 412):
                         event["state"] = "terminal_error"
                         event["outcome"] = f"http_{resp.status_code}"
+                        self._mark_completed(pod_uid, event)
                         return event
 
                     # Retryable HTTP status (429 / 5xx)
                     last_error = f"HTTP {resp.status_code}"
-                    event["state"] = "retryable_error"
-                    event["outcome"] = f"http_{resp.status_code}"
                     if attempt <= self.max_retries:
+                        event["state"] = "retryable_error"
+                        event["outcome"] = f"http_{resp.status_code}"
                         reconcile_state, _ = await self._reconcile_pod(
                             client, pod_name, pod_uid
                         )
                         if reconcile_state == "already_completed":
                             event["state"] = "already_completed"
                             event["outcome"] = "already_completed"
+                            self._mark_completed(pod_uid, event)
                             return event
                         if reconcile_state == "uid_mismatch":
                             event["state"] = "terminal_error"
                             event["outcome"] = "uid_mismatch"
+                            self._mark_completed(pod_uid, event)
                             return event
                         delay = self.backoff_delays[
                             min(attempt - 1, len(self.backoff_delays) - 1)
@@ -1260,19 +1448,108 @@ class QuarantineManager:
                         if delay > 0:
                             await self.sleep_fn(delay)
                         continue
+
+                    event["state"] = "retry_exhausted"
+                    event["outcome"] = f"retry_exhausted: {last_error}"
+                    self.retry_exhausted_at[pod_uid] = self.clock()
+                    self.retry_exhausted_at.move_to_end(pod_uid)
                     return event
 
         except Exception as exc:
-            event["state"] = "retryable_error"
-            event["outcome"] = redact_text(f"error: {exc}")
+            event["state"] = "retry_exhausted"
+            event["outcome"] = redact_text(f"retry_exhausted: {exc}")
+            self.retry_exhausted_at[pod_uid] = self.clock()
+            self.retry_exhausted_at.move_to_end(pod_uid)
+        finally:
+            self.in_flight_uids.discard(pod_uid)
+            self._evict_completed_if_needed()
         return event
 
 
-# ---------------- Sensor Health Registry (Phase 2.5) ----------------
+# ---------------- Sensor Health Registry & Run Verdicts (Phase 2.5 / v4.1) ----------------
+
+POSITIVE_CONTROL_PREFIX = "/workspace/.ci-ids-positive-control-"
+
+
+def _compute_counter_deltas(
+    start_counters: dict[str, Any] | None,
+    end_counters: dict[str, Any] | None,
+) -> tuple[dict[str, dict[str, int]], int, int]:
+    start_map = start_counters or {}
+    end_map = end_counters or {}
+    if (
+        (
+            "failures" in start_map
+            or "dropped" in start_map
+            or "failures" in end_map
+            or "dropped" in end_map
+        )
+        and not any(
+            isinstance(v, dict)
+            for v in list(start_map.values()) + list(end_map.values())
+        )
+    ):
+        start_map = {"sensor": start_map}
+        end_map = {"sensor": end_map}
+
+    sensor_names = sorted(set(start_map.keys()) | set(end_map.keys()))
+    deltas: dict[str, dict[str, int]] = {}
+    total_failures_delta = 0
+    total_dropped_delta = 0
+    for name in sensor_names:
+        s_entry = start_map.get(name) if isinstance(start_map.get(name), dict) else {}
+        e_entry = end_map.get(name) if isinstance(end_map.get(name), dict) else {}
+        f_delta = max(0, int(e_entry.get("failures", 0)) - int(s_entry.get("failures", 0)))
+        d_delta = max(0, int(e_entry.get("dropped", 0)) - int(s_entry.get("dropped", 0)))
+        deltas[name] = {
+            "failures_delta": f_delta,
+            "dropped_delta": d_delta,
+        }
+        total_failures_delta += f_delta
+        total_dropped_delta += d_delta
+    return deltas, total_failures_delta, total_dropped_delta
+
+
+def evaluate_run_verdict(
+    run_id: str,
+    security_alerts_count: int,
+    control_observed: bool,
+    start_counters: dict[str, Any] | None,
+    end_counters: dict[str, Any] | None,
+    fault_active: bool = False,
+) -> dict[str, Any]:
+    """Pure per-run telemetry verdict separating alerts, positive control, and delivery deltas."""
+    counter_deltas, total_failures_delta, total_dropped_delta = _compute_counter_deltas(
+        start_counters, end_counters
+    )
+    reasons: list[str] = []
+    if not control_observed:
+        reasons.append("MISSING_FALCO_POSITIVE_CONTROL")
+    if fault_active or total_failures_delta > 0 or total_dropped_delta > 0:
+        reasons.append("SENSOR_DELIVERY_DEGRADATION")
+
+    if security_alerts_count > 0:
+        verdict = "alerted"
+    elif reasons:
+        verdict = "inconclusive"
+    else:
+        verdict = "clean"
+
+    return {
+        "run_id": run_id,
+        "verdict": verdict,
+        "positive_control_observed": bool(control_observed),
+        "security_alerts": int(security_alerts_count),
+        "fault_active": bool(fault_active),
+        "counter_deltas": counter_deltas,
+        "total_failures_delta": total_failures_delta,
+        "total_dropped_delta": total_dropped_delta,
+        "reasons": reasons,
+    }
 
 
 class SensorHealthRegistry:
-    """Tracks per-sensor freshness, delivery errors, and fault-injection state."""
+    """Separates endpoint liveness, event delivery health, positive controls, and run windows."""
 
     REQUIRED_SENSORS = ("falco", "egress-proxy", "ci-services")
 
@@ -1280,47 +1557,129 @@ class SensorHealthRegistry:
         self,
         stale_after_seconds: float = SENSOR_STALE_SECONDS,
         clock: Callable[[], float] = time.time,
+        max_run_observations: int = 200,
+        max_positive_controls: int = 200,
     ) -> None:
         self.stale_after_seconds = stale_after_seconds
         self.clock = clock
+        self.max_run_observations = max_run_observations
+        self.max_positive_controls = max_positive_controls
         self.reset()
 
+    def _default_sensor_entry(self, name: str) -> dict[str, Any]:
+        return {
+            "sensor_name": name,
+            "liveness": "unknown",
+            "reported_status": "unknown",
+            "last_seen_epoch": None,
+            "last_seen_ts": None,
+            "last_probe_ok": None,
+            "sent": 0,
+            "retries": 0,
+            "failures": 0,
+            "consecutive_failures": 0,
+            "dropped": 0,
+            "last_status_code": None,
+            "last_error": None,
+        }
+
     def reset(self) -> None:
-        self._sensors: dict[str, dict[str, Any]] = {}
-        for name in self.REQUIRED_SENSORS:
-            self._sensors[name] = {
-                "sensor_name": name,
-                "reported_status": "unknown",
-                "last_seen_epoch": None,
-                "last_seen_ts": None,
-                "last_probe_ok": None,
-                "sent": 0,
-                "retries": 0,
-                "failures": 0,
-                "consecutive_failures": 0,
-                "dropped": 0,
-                "last_status_code": None,
-                "last_error": None,
+        self._sensors: dict[str, dict[str, Any]] = {
+            name: self._default_sensor_entry(name) for name in self.REQUIRED_SENSORS
+        }
+        self._positive_controls: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._last_control_ts: str | None = None
+        self._last_control_epoch: float | None = None
+        self._last_control_run_id: str | None = None
+        self.run_observations: OrderedDict[str, dict[str, Any]] = OrderedDict()
+
+    def record_positive_control(
+        self,
+        run_id: str | None,
+        pod_name: str | None = None,
+        pod_uid: str | None = None,
+        sentinel_file: str | None = None,
+        received_mono: float | None = None,
+    ) -> dict[str, Any]:
+        now = self.clock()
+        ts = utc_now(now)
+        rec = {
+            "run_id": run_id,
+            "pod_name": pod_name,
+            "pod_uid": pod_uid,
+            "sentinel_file": sentinel_file,
+            "received_mono": received_mono,
+            "received_ts": ts,
+        }
+        self._last_control_ts = ts
+        self._last_control_epoch = now
+        if run_id and run_id != "none":
+            self._last_control_run_id = run_id
+            self._positive_controls[run_id] = rec
+            self._positive_controls.move_to_end(run_id)
+            while len(self._positive_controls) > self.max_positive_controls:
+                self._positive_controls.popitem(last=False)
+            if run_id in self.run_observations:
+                self.run_observations[run_id]["positive_control_observed"] = True
+        return rec
+
+    def has_positive_control(self, run_id: str | None) -> bool:
+        if not run_id or run_id == "none":
+            return False
+        return run_id in self._positive_controls
+
+    def capture_counters(self) -> dict[str, dict[str, int]]:
+        return {
+            name: {
+                "sent": int(self._sensors[name]["sent"]),
+                "retries": int(self._sensors[name]["retries"]),
+                "failures": int(self._sensors[name]["failures"]),
+                "dropped": int(self._sensors[name]["dropped"]),
+                "consecutive_failures": int(self._sensors[name]["consecutive_failures"]),
             }
+            for name in self.REQUIRED_SENSORS
+        }
+
+    def start_run_observation(
+        self,
+        run_id: str,
+        *,
+        ingest_fault_status_code: int | None = None,
+    ) -> dict[str, Any]:
+        obs = {
+            "run_id": run_id,
+            "started_ts": utc_now(self.clock()),
+            "start_counters": self.capture_counters(),
+            "ingest_fault_status_code": ingest_fault_status_code,
+            "fault_active": ingest_fault_status_code is not None,
+            "positive_control_observed": self.has_positive_control(run_id),
+        }
+        self.run_observations[run_id] = obs
+        self.run_observations.move_to_end(run_id)
+        while len(self.run_observations) > self.max_run_observations:
+            self.run_observations.popitem(last=False)
+        return obs
+
+    def get_run_observation(self, run_id: str) -> dict[str, Any] | None:
+        return self.run_observations.get(run_id)
+
+    def mark_fault_for_active_runs(self, registry: PodRegistry | None = None) -> None:
+        for rid, obs in self.run_observations.items():
+            if obs.get("fault_active"):
+                continue
+            if registry is not None:
+                pod_rec = registry.get_by_run_id(rid)
+                if pod_rec is not None and (
+                    pod_rec.get("terminated_confirmed")
+                    or pod_rec.get("phase") in ("Succeeded", "Failed")
+                ):
+                    continue
+            obs["fault_active"] = True
 
     def record_receipt(self, sensor_name: str, status_code: int = 200) -> None:
         now = self.clock()
         entry = self._sensors.setdefault(
-            sensor_name,
-            {
-                "sensor_name": sensor_name,
-                "reported_status": "healthy",
-                "last_seen_epoch": None,
-                "last_seen_ts": None,
-                "last_probe_ok": None,
-                "sent": 0,
-                "retries": 0,
-                "failures": 0,
-                "consecutive_failures": 0,
-                "dropped": 0,
-                "last_status_code": None,
-                "last_error": None,
-            },
+            sensor_name, self._default_sensor_entry(sensor_name)
         )
         entry["last_seen_epoch"] = now
         entry["last_seen_ts"] = utc_now(now)
@@ -1332,7 +1691,9 @@ class SensorHealthRegistry:
         else:
             entry["failures"] += 1
             entry["consecutive_failures"] += 1
-            entry["reported_status"] = "degraded"
+            entry["reported_status"] = (
+                "unhealthy" if entry["consecutive_failures"] >= 2 else "degraded"
+            )
             entry["last_error"] = f"HTTP {status_code}"
 
     def record_heartbeat(
@@ -1340,33 +1701,25 @@ class SensorHealthRegistry:
     ) -> None:
         now = self.clock()
         entry = self._sensors.setdefault(
-            sensor_name,
-            {
-                "sensor_name": sensor_name,
-                "reported_status": "healthy",
-                "last_seen_epoch": None,
-                "last_seen_ts": None,
-                "last_probe_ok": None,
-                "sent": 0,
-                "retries": 0,
-                "failures": 0,
-                "consecutive_failures": 0,
-                "dropped": 0,
-                "last_status_code": None,
-                "last_error": None,
-            },
+            sensor_name, self._default_sensor_entry(sensor_name)
         )
         entry["last_seen_epoch"] = now
         entry["last_seen_ts"] = utc_now(now)
         if isinstance(delivery, dict):
             entry["reported_status"] = str(delivery.get("status") or "healthy")
-            entry["sent"] = int(delivery.get("sent", entry["sent"]))
-            entry["retries"] = int(delivery.get("retries", entry["retries"]))
-            entry["failures"] = int(delivery.get("failures", entry["failures"]))
+            entry["sent"] = max(entry["sent"], int(delivery.get("sent", entry["sent"])))
+            entry["retries"] = max(
+                entry["retries"], int(delivery.get("retries", entry["retries"]))
+            )
+            entry["failures"] = max(
+                entry["failures"], int(delivery.get("failures", entry["failures"]))
+            )
             entry["consecutive_failures"] = int(
                 delivery.get("consecutive_failures", 0)
             )
-            entry["dropped"] = int(delivery.get("dropped", entry["dropped"]))
+            entry["dropped"] = max(
+                entry["dropped"], int(delivery.get("dropped", entry["dropped"]))
+            )
             entry["last_status_code"] = delivery.get("last_status_code")
             entry["last_error"] = delivery.get("last_error")
         else:
@@ -1383,35 +1736,28 @@ class SensorHealthRegistry:
     ) -> None:
         now = self.clock()
         entry = self._sensors.setdefault(
-            sensor_name,
-            {
-                "sensor_name": sensor_name,
-                "reported_status": "unknown",
-                "last_seen_epoch": None,
-                "last_seen_ts": None,
-                "last_probe_ok": None,
-                "sent": 0,
-                "retries": 0,
-                "failures": 0,
-                "consecutive_failures": 0,
-                "dropped": 0,
-                "last_status_code": None,
-                "last_error": None,
-            },
+            sensor_name, self._default_sensor_entry(sensor_name)
         )
         entry["last_probe_ok"] = ok
+        entry["liveness"] = "up" if ok else "down"
         if ok:
             entry["last_seen_epoch"] = now
             entry["last_seen_ts"] = utc_now(now)
             if isinstance(delivery, dict):
                 entry["reported_status"] = str(delivery.get("status") or "healthy")
-                entry["sent"] = int(delivery.get("sent", entry["sent"]))
-                entry["retries"] = int(delivery.get("retries", entry["retries"]))
-                entry["failures"] = int(delivery.get("failures", entry["failures"]))
+                entry["sent"] = max(entry["sent"], int(delivery.get("sent", entry["sent"])))
+                entry["retries"] = max(
+                    entry["retries"], int(delivery.get("retries", entry["retries"]))
+                )
+                entry["failures"] = max(
+                    entry["failures"], int(delivery.get("failures", entry["failures"]))
+                )
                 entry["consecutive_failures"] = int(
                     delivery.get("consecutive_failures", 0)
                 )
-                entry["dropped"] = int(delivery.get("dropped", entry["dropped"]))
+                entry["dropped"] = max(
+                    entry["dropped"], int(delivery.get("dropped", entry["dropped"]))
+                )
                 entry["last_status_code"] = delivery.get("last_status_code")
                 entry["last_error"] = delivery.get("last_error")
             else:
@@ -1437,23 +1783,24 @@ class SensorHealthRegistry:
             age_seconds = round(now - last_epoch, 1) if last_epoch is not None else None
             stale = last_epoch is None or (now - last_epoch) > self.stale_after_seconds
 
+            liveness = raw.get("liveness", "unknown")
             reported = raw["reported_status"]
             consec = raw["consecutive_failures"]
             dropped = raw["dropped"]
 
-            if consec >= 2 or reported == "unhealthy":
-                status = "unhealthy"
+            if liveness == "down" or consec >= 2 or reported == "unhealthy":
+                delivery_status = "unhealthy"
             elif (
                 ingest_fault_code is not None
                 or consec >= 1
-                or dropped > 0
                 or stale
                 or reported == "degraded"
             ):
-                status = "degraded"
+                delivery_status = "degraded"
             else:
-                status = "healthy"
+                delivery_status = "healthy"
 
+            status = delivery_status
             if status == "unhealthy":
                 overall = "unhealthy"
                 all_fresh_healthy = False
@@ -1462,9 +1809,20 @@ class SensorHealthRegistry:
                     overall = "degraded"
                 all_fresh_healthy = False
 
-            sensors_out[name] = {
+            sensor_payload: dict[str, Any] = {
                 "sensor_name": name,
                 "status": status,
+                "liveness": liveness,
+                "delivery": {
+                    "status": delivery_status,
+                    "sent": raw["sent"],
+                    "retries": raw["retries"],
+                    "failures": raw["failures"],
+                    "consecutive_failures": consec,
+                    "dropped": dropped,
+                    "last_status_code": raw["last_status_code"],
+                    "last_error": raw["last_error"],
+                },
                 "stale": stale,
                 "age_seconds": age_seconds,
                 "last_seen_ts": raw["last_seen_ts"],
@@ -1476,6 +1834,13 @@ class SensorHealthRegistry:
                 "last_status_code": raw["last_status_code"],
                 "last_error": raw["last_error"],
             }
+            if name == "falco":
+                sensor_payload["positive_control"] = {
+                    "last_control_ts": self._last_control_ts,
+                    "last_control_run_id": self._last_control_run_id,
+                    "observed_count": len(self._positive_controls),
+                }
+            sensors_out[name] = sensor_payload
 
         if ingest_fault_code is not None:
             if overall == "healthy":
@@ -1484,9 +1849,15 @@ class SensorHealthRegistry:
 
         return {
             "overall": overall,
-            "fresh_for_clean_verdict": all_fresh_healthy,
+            "fresh_for_clean_verdict": all_fresh_healthy and bool(self._positive_controls),
             "ingest_fault_status_code": ingest_fault_code,
             "stale_after_seconds": self.stale_after_seconds,
+            "positive_control": {
+                "last_control_ts": self._last_control_ts,
+                "last_control_run_id": self._last_control_run_id,
+                "observed_count": len(self._positive_controls),
+                "observed_run_ids": list(self._positive_controls.keys())[-20:],
+            },
             "sensors": sensors_out,
             "timestamp": utc_now(now),
         }
@@ -1741,20 +2112,37 @@ app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 # ---------------- Alert Storage & Correlation Helpers ----------------
 
 
+def _alert_dedup_key(alert: dict[str, Any]) -> tuple[Any, ...]:
+    base = (
+        alert.get("source"),
+        alert.get("pod_uid") or alert.get("k8s_pod"),
+        alert.get("rule"),
+    )
+    tags = alert.get("tags") or []
+    is_positive_control = bool(alert.get("is_positive_control")) or (
+        "positive_control" in tags
+    )
+    is_buildkit = (
+        ("buildkit" in tags)
+        or ("remote_builder" in tags)
+        or (alert.get("rule") == "CI BuildKit Worker Execution")
+    )
+    if is_positive_control or is_buildkit:
+        output_fields = alert.get("output_fields") or {}
+        return base + (
+            alert.get("run_id"),
+            output_fields.get("fd.name"),
+            output_fields.get("proc.cmdline"),
+        )
+    return base
+
+
 def record_alert(alert: dict[str, Any]) -> dict[str, Any]:
     redacted_alert = redact_obj(alert)
     now_mono = time.monotonic()
-    key = (
-        redacted_alert.get("source"),
-        redacted_alert.get("pod_uid") or redacted_alert.get("k8s_pod"),
-        redacted_alert.get("rule"),
-    )
+    key = _alert_dedup_key(redacted_alert)
     for existing in alerts_store:
-        existing_key = (
-            existing.get("source"),
-            existing.get("pod_uid") or existing.get("k8s_pod"),
-            existing.get("rule"),
-        )
+        existing_key = _alert_dedup_key(existing)
         if (
             existing_key == key
             and (now_mono - existing.get("_last_mono", 0.0)) <= DEDUP_WINDOW_SECONDS
@@ -1855,6 +2243,7 @@ def _check_ingest_fault(sensor_name: str) -> JSONResponse | None:
     fault_code = ingest_fault_state.get("status_code")
     if fault_code is not None:
         sensor_health.record_receipt(sensor_name, status_code=fault_code)
+        sensor_health.mark_fault_for_active_runs(pod_registry)
         return JSONResponse(
             status_code=fault_code,
             content={"detail": f"Simulated collector ingest fault (HTTP {fault_code})"},
@@ -1969,10 +2358,54 @@ async def set_ingest_fault(
             detail="status_code must be null or an HTTP error code (400-599)",
         )
     ingest_fault_state["status_code"] = code
+    if code is not None:
+        sensor_health.mark_fault_for_active_runs(pod_registry)
     return {
         "status": "updated",
         "ingest_fault_status_code": ingest_fault_state["status_code"],
     }
+
+
+@app.get("/api/runs/{run_id}/verdict")
+async def get_run_verdict(
+    run_id: str, _: None = Depends(require_operator)
+) -> dict[str, Any]:
+    if SA_TOKEN_PATH.exists():
+        with suppress(Exception):
+            await probe_sensors()
+
+    obs = sensor_health.get_run_observation(run_id)
+    end_counters = sensor_health.capture_counters()
+    start_counters = obs["start_counters"] if obs is not None else end_counters
+    control_observed = sensor_health.has_positive_control(run_id)
+    sec_alerts_count = sum(
+        1
+        for a in alerts_store
+        if a.get("run_id") == run_id
+        and a.get("is_ci_rule")
+        and not a.get("is_positive_control")
+    )
+    if obs is not None:
+        fault_active = bool(obs.get("fault_active", False))
+        if not fault_active and ingest_fault_state.get("status_code") is not None:
+            pod_rec = pod_registry.get_by_run_id(run_id)
+            if pod_rec is None or not (
+                pod_rec.get("terminated_confirmed")
+                or pod_rec.get("phase") in ("Succeeded", "Failed")
+            ):
+                fault_active = True
+                obs["fault_active"] = True
+    else:
+        fault_active = ingest_fault_state.get("status_code") is not None
+
+    return evaluate_run_verdict(
+        run_id=run_id,
+        security_alerts_count=sec_alerts_count,
+        control_observed=control_observed,
+        start_counters=start_counters,
+        end_counters=end_counters,
+        fault_active=fault_active,
+    )
 
 
 # ---------------- Sensor Alert Ingestion Endpoints ----------------
@@ -2002,6 +2435,17 @@ async def ingest_falco_alert(
     attribution_status = "resolved" if pod_rec else ("unresolved" if k8s_pod else "unresolved")
 
     is_ci_rule = "ci_ids" in tags
+    is_positive_control = "positive_control" in tags
+    is_security_alert = not is_positive_control
+
+    fd_name = str(output_fields.get("fd.name") or "")
+    extracted_run_id: str | None = None
+    if is_positive_control and fd_name.startswith(POSITIVE_CONTROL_PREFIX):
+        suffix = fd_name[len(POSITIVE_CONTROL_PREFIX) :].strip()
+        if suffix and suffix != "none":
+            extracted_run_id = suffix
+    effective_run_id = extracted_run_id or (pod_rec.get("run_id") if pod_rec else None)
+
     alert = {
         "id": f"falco-{uuid.uuid4().hex[:10]}",
         "timestamp": event_ts,
@@ -2014,7 +2458,7 @@ async def ingest_falco_alert(
         "k8s_pod": k8s_pod,
         "pod_uid": pod_rec.get("pod_uid") if pod_rec else None,
         "job_uid": pod_rec.get("job_uid") if pod_rec else None,
-        "run_id": pod_rec.get("run_id") if pod_rec else None,
+        "run_id": effective_run_id,
         "role": pod_rec.get("role") if pod_rec else None,
         "profile": pod_rec.get("profile") if pod_rec else None,
         "stage": pod_rec.get("stage") if pod_rec else None,
@@ -2022,13 +2466,25 @@ async def ingest_falco_alert(
         "container": output_fields.get("container.name"),
         "tags": tags,
         "is_ci_rule": is_ci_rule,
+        "is_positive_control": is_positive_control,
+        "is_security_alert": is_security_alert,
         "output_fields": output_fields,
         "raw": payload,
     }
     stored = record_alert(alert)
 
+    if is_positive_control:
+        sensor_health.record_positive_control(
+            run_id=effective_run_id,
+            pod_name=k8s_pod,
+            pod_uid=pod_rec.get("pod_uid") if pod_rec else None,
+            sentinel_file=fd_name or None,
+            received_mono=received_mono,
+        )
+
     if (
         is_ci_rule
+        and is_security_alert
         and k8s_ns == RUNNER_NAMESPACE
         and str(priority).lower() in ("critical", "emergency", "alert")
     ):
@@ -2037,7 +2493,7 @@ async def ingest_falco_alert(
             pod_uid=pod_rec.get("pod_uid") if pod_rec else None,
             job_name=pod_rec.get("job_name") if pod_rec else None,
             job_uid=pod_rec.get("job_uid") if pod_rec else None,
-            run_id=pod_rec.get("run_id") if pod_rec else None,
+            run_id=effective_run_id,
             attribution_status=attribution_status,
             rule=rule,
             received_mono=received_mono,
@@ -2045,7 +2501,7 @@ async def ingest_falco_alert(
             received_ts=received_ts,
         )
 
-    if is_ci_rule:
+    if is_ci_rule and is_security_alert:
         _correlate_and_respond(
             pod_rec=pod_rec,
             pod_name=k8s_pod,
@@ -2062,6 +2518,9 @@ async def ingest_falco_alert(
         "status": "accepted",
         "id": stored["id"],
         "is_ci_rule": is_ci_rule,
+        "is_positive_control": is_positive_control,
+        "is_security_alert": is_security_alert,
+        "run_id": effective_run_id,
         "pod_uid": stored.get("pod_uid"),
         "attribution_status": attribution_status,
         "occurrences": stored["occurrences"],
@@ -2114,6 +2573,8 @@ async def ingest_egress_alert(
         "container": "runner" if pod_name else None,
         "tags": ["ci_ids", "egress_proxy", payload.get("action", "detected")],
         "is_ci_rule": True,
+        "is_positive_control": False,
+        "is_security_alert": True,
         "raw": payload,
     }
     stored = record_alert(alert)
@@ -2203,6 +2664,8 @@ async def ingest_integrity_alert(
         "container": "runner" if pod_name else None,
         "tags": ["ci_ids", "supply_chain", "integrity"],
         "is_ci_rule": True,
+        "is_positive_control": False,
+        "is_security_alert": True,
         "raw": payload,
     }
     stored = record_alert(alert)
@@ -2252,12 +2715,15 @@ async def ingest_integrity_alert(
 @app.get("/api/alerts")
 async def get_alerts(
     ci_only: bool = False,
+    include_controls: bool = False,
     source: str | None = None,
     run_id: str | None = None,
     pod_uid: str | None = None,
     limit: int = 100,
 ) -> dict[str, Any]:
     items = list(alerts_store)
+    if not include_controls:
+        items = [a for a in items if not a.get("is_positive_control")]
     if ci_only:
         items = [a for a in items if a.get("is_ci_rule")]
     if source:
@@ -2319,6 +2785,13 @@ async def run_ci_job(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    if SA_TOKEN_PATH.exists():
+        with suppress(Exception):
+            await probe_sensors()
+    sensor_health.start_run_observation(
+        run_id, ingest_fault_status_code=ingest_fault_state.get("status_code")
+    )
+
     async with k8s_client() as client:
         resp = await client.post(
             f"/apis/batch/v1/namespaces/{RUNNER_NAMESPACE}/jobs", json=job_manifest
@@ -2368,8 +2841,9 @@ async def list_jobs() -> dict[str, Any]:
         if jobs_resp.status_code != 200:
             raise HTTPException(status_code=502, detail=jobs_resp.text)
 
+        pods_available = pods_resp.status_code == 200
         pods_by_job: dict[str, dict[str, Any]] = {}
-        if pods_resp.status_code == 200:
+        if pods_available:
             for pod in pods_resp.json().get("items", []):
                 pod_registry.upsert_pod(pod, event_type="MODIFIED")
                 jname = pod.get("metadata", {}).get("labels", {}).get("job-name")
@@ -2382,26 +2856,44 @@ async def list_jobs() -> dict[str, Any]:
             labels = meta.get("labels", {})
             status = job.get("status", {})
             jname = meta.get("name", "")
-            pod = pods_by_job.get(jname)
+            job_uid = meta.get("uid")
+            run_id = labels.get("ci-run-id")
+            pod = pods_by_job.get(jname) if pods_available else None
             pod_meta = pod.get("metadata", {}) if pod else {}
             pod_name = pod_meta.get("name") if pod else None
             pod_uid = pod_meta.get("uid") if pod else None
-            pod_phase = (
-                pod.get("status", {}).get("phase") if pod else "Deleted/Quarantined"
-            )
-            if pod and pod_meta.get("deletionTimestamp"):
-                pod_phase = "Terminating"
 
-            if status.get("succeeded", 0) >= 1:
+            if not pods_available:
+                pod_phase = "Unavailable"
+            elif pod is None:
+                pod_phase = "Missing"
+            elif pod_meta.get("deletionTimestamp"):
+                pod_phase = "Terminating"
+            else:
+                pod_phase = pod.get("status", {}).get("phase") or "Unknown"
+
+            if not pods_available:
+                job_state = "PodsUnavailable"
+            elif status.get("succeeded", 0) >= 1:
                 job_state = "Succeeded"
             elif status.get("failed", 0) >= 1:
                 job_state = "Failed"
             elif pod_name is None and status.get("startTime"):
-                job_state = "Quarantined"
+                job_state = "PodMissing"
             elif status.get("active", 0) >= 1:
                 job_state = "Running"
             else:
                 job_state = "Pending"
+
+            q_ev = quarantine_manager.find_event_for_workload(
+                pod_uid=pod_uid,
+                job_name=jname,
+                job_uid=job_uid,
+                run_id=run_id,
+            )
+            response_state = q_ev.get("state") if q_ev else None
+            response_trigger_rule = q_ev.get("trigger_rule") if q_ev else None
+            response_pod_uid = q_ev.get("pod_uid") if q_ev else None
 
             profile = labels.get("ci-profile") or (
                 "hardened" if labels.get("hardened") == "true" else "legacy"
@@ -2415,8 +2907,8 @@ async def list_jobs() -> dict[str, Any]:
             results.append(
                 {
                     "job_name": jname,
-                    "job_uid": meta.get("uid"),
-                    "run_id": labels.get("ci-run-id"),
+                    "job_uid": job_uid,
+                    "run_id": run_id,
                     "scenario": labels.get("ci-scenario"),
                     "stage": stage,
                     "profile": profile,
@@ -2424,6 +2916,10 @@ async def list_jobs() -> dict[str, Any]:
                     "hardened": profile == "hardened",
                     "netpol_enforced": labels.get("ci-netpol") == "enforced",
                     "state": job_state,
+                    "job_state": job_state,
+                    "response_state": response_state,
+                    "response_trigger_rule": response_trigger_rule,
+                    "response_pod_uid": response_pod_uid,
                     "pod_name": pod_name,
                     "pod_uid": pod_uid,
                     "pod_phase": pod_phase,

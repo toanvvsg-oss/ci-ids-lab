@@ -125,19 +125,26 @@ reload-rules: ## Re-apply Falco config/rules and restart Falco DaemonSet
 	@$(KUBECTL) --context "$(KUBE_CONTEXT)" -n ci-ids rollout restart ds/falco
 	@$(KUBECTL) --context "$(KUBE_CONTEXT)" -n ci-ids rollout status ds/falco --timeout=180s
 
-test-offline: ## Run fast offline unit tests inside $(IMAGE)
+test-offline: ## Run fast offline unit tests inside $(IMAGE) using live read-only source mounts
 	@echo "==> Running offline unit tests in $(IMAGE)..."
-	@docker run --rm -v "$(PWD)/tests:/app/tests" "$(IMAGE)" python3 -m unittest discover -s /app/tests -v
+	@docker run --rm \
+		-v "$(PWD)/services/common:/app/common:ro" \
+		-v "$(PWD)/services/ids_console:/app/ids_console:ro" \
+		-v "$(PWD)/services/egress_proxy:/app/egress_proxy:ro" \
+		-v "$(PWD)/services/ci_services:/app/ci_services:ro" \
+		-v "$(PWD)/scripts:/app/scripts:ro" \
+		-v "$(PWD)/tests:/app/tests:ro" \
+		"$(IMAGE)" python3 -m unittest discover -s /app/tests -v
 
 test-netpol: ## Verify Lab 09 NetworkPolicy proof (Baseline -> Enforced -> After Cleanup)
 	@CONSOLE_URL="$(CONSOLE_URL)" ATTACKER_URL="$(ATTACKER_URL)" KUBE_CONTEXT="$(KUBE_CONTEXT)" python3 scripts/verify_networkpolicy.py
 
-deploy-buildkit: ## Deploy optional Lab 13 remote BuildKit worker in ci-builders
-	@echo "==> Deploying optional BuildKit worker (context: $(KUBE_CONTEXT))..."
+deploy-buildkit: ## Deploy optional Lab 13 Python simulation of remote BuildKit worker in ci-builders
+	@echo "==> Deploying optional Python simulation of remote BuildKit worker (context: $(KUBE_CONTEXT))..."
 	@$(KUBECTL) --context "$(KUBE_CONTEXT)" apply -f k8s/optional/buildkit-worker.yaml
 	@$(KUBECTL) --context "$(KUBE_CONTEXT)" -n ci-builders rollout status deploy/buildkit-worker --timeout=120s
 
-test-buildkit: ## Run optional Lab 13 remote BuildKit worker concurrent build test
+test-buildkit: ## Run optional Lab 13 Python simulation of remote BuildKit concurrent build test
 	@CONSOLE_URL="$(CONSOLE_URL)" ATTACKER_URL="$(ATTACKER_URL)" KUBE_CONTEXT="$(KUBE_CONTEXT)" python3 scripts/test_buildkit.py
 
 smoke-test: ## Run end-to-end IDS/IPS verification against the live cluster

@@ -15,7 +15,8 @@ It combines two complementary detection layers in a single glass-box console:
 │                                                                              │
 │  Namespace: ci-runners (Ephemeral CI Job Pods)                               │
 │  ┌────────────────────────────────────────────────────────────────────────┐  │
-│  │  Job Pod (/secrets/deploy-token, SA token, HTTP_PROXY -> :3128)        │  │
+│  │  Job Pod (default PROFILE=hardened: UID 1000, no PR /secrets, HTTP_PROXY) │
+│  │  (PROFILE=legacy mounts synthetic /secrets/deploy-token + SA token)    │  │
 │  └───┬───────────────────────────────────────────┬────────────────────────┘  │
 │      │ 1. Syscalls (openat/execve/connect)       │ 2. HTTP_PROXY (:3128)     │
 │      ▼ (Kernel eBPF CO-RE ringbuf)               ▼                           │
@@ -43,7 +44,7 @@ It combines two complementary detection layers in a single glass-box console:
 | `falco` | — | DaemonSet (`modern_ebpf`) | `ci-ids` | Kernel Syscall IDS shipping alerts to `ids-console` (`X-Sensor-Token`) |
 | `ci-services` | — | `http://ci-services.ci-system.svc.cluster.local:8000` | `ci-system` | Simulated internal git mirror, receipts, artifact registry & SLSA Ed25519 promotion gate |
 | `attacker-c2` | `http://localhost:8181` (`127.0.0.1` only) | `http://attacker-c2.ci-system.svc.cluster.local:9000` | `ci-system` | Simulated external HTTP exfil (`:9000`), TCP C2 (`:4444`), and DNS C2 (`UDP :53`) |
-| `buildkit-worker` *(optional)* | — | `http://buildkit-worker.ci-builders.svc.cluster.local:1234` | `ci-builders` | Optional remote builder worker for [Lab 13](labs/13-remote-buildkit-worker.md) |
+| `buildkit-worker` *(optional)* | — | `http://buildkit-worker.ci-builders.svc.cluster.local:1234` | `ci-builders` | Optional **Python simulation of remote BuildKit** worker for [Lab 13](labs/13-remote-buildkit-worker.md) |
 
 > **Loopback Binding (`127.0.0.1`) & Safe Migration for Existing Clusters:**  
 > `k8s/kind-config.yaml` now sets `listenAddress: "127.0.0.1"` on both host ports (`8180` and `8181`) so the lab is never exposed to your LAN. **Editing `k8s/kind-config.yaml` alone does NOT rebind an already-running `kind` cluster** — Docker port mappings are fixed at node creation time. To migrate safely, either:
@@ -87,8 +88,8 @@ make operator-token
 | Deprecated (v3) | Current (v4) | Meaning |
 | :--- | :--- | :--- |
 | `containment_ms` | `delete_accepted_ms` | Elapsed ms until K8s API accepted `DELETE` (with `preconditions.uid`) |
-| *(conflated)* | `runtime_exit_ms` | Elapsed ms until Watch/Pod status confirmed runtime exit (`null` / `unknown` until observed) |
-| *(implied killed)* | `state` | `in_flight` → `delete_accepted` → **`terminated`** *(reserved strictly for confirmed runtime exit)*, or `delete_accepted_exit_unconfirmed` / `already_completed` / `terminal_error` |
+| *(conflated)* | `runtime_finished_at` / `observation_latency_ms` | `runtime_finished_at`: `runner` container `state.terminated.finishedAt` (`null` / `unknown` when absent — never console wall time). `observation_latency_ms` (`runtime_exit_ms` alias): elapsed monotonic ms until Watch observed termination |
+| *(implied killed)* | `job_state` & `response_state` | `list_jobs()` separates `job_state` (`Succeeded`/`Failed`/`Running`/`Pending`/`PodMissing`/`PodsUnavailable`) from `response_state` (`in_flight` → `delete_accepted` → **`terminated`**, `delete_accepted_exit_unconfirmed`, `retry_exhausted`, `already_completed`, `terminal_error`) |
 
 ### 15 Original Smoke Cases → v4 Mapping
 
@@ -119,7 +120,7 @@ This lab includes **2 clean baselines ("Good Cases")** and **9 real-world CI att
 | Scenario (`JOB=...`) | Type | What Happens | Caught By |
 | :--- | :---: | :--- | :--- |
 | `benign-build` | **Good** | Internal git checkout + unit test + artifact upload | **0 alerts** (clean baseline) |
-| `benign-noisy-build` | **Good** | Noisy `/workspace/.build-cache` script + subshell; in `STAGE=release`, signs artifact with `/secrets/deploy-token` | **0 alerts** (context-aware tuning) |
+| `benign-noisy-build` | **Good** | Noisy `/workspace/.build-cache` script + subshell; in `STAGE=release`, signs artifact with `/secrets/release-signing-key` | **0 alerts** (context-aware tuning) |
 | `attack-secret-exfil` | **Malicious** | Reads `/secrets/deploy-token` and POSTs to `attacker-c2:9000` | Falco (`CI Secret File Read`) + Egress Proxy (`DLP`) |
 | `attack-reverse-shell` | **Malicious** | Raw TCP socket to `attacker-c2:4444` bypassing `HTTP_PROXY` | Falco (`CI Direct Outbound Proxy Bypass`) |
 | `attack-dropper-exec` | **Malicious** | Fetches `payload.sh`, stages & runs `/tmp/stage-helper` | Falco (`CI Execution from Temp Directory`) + Egress Proxy |
@@ -140,16 +141,17 @@ make status                                       # Show pods/services across na
 make operator-token                               # Print local dev operator token for UI Sign-In
 make run-job JOB=benign-build                     # Launch a hardened PR job (default: PROFILE=hardened STAGE=pr)
 make run-job JOB=benign-noisy-build STAGE=release # Run with release-stage signing key only
+make run-job JOB=attack-secret-exfil PROFILE=legacy # Classroom legacy profile (synthetic /secrets/deploy-token)
 make run-job JOB=attack-k8s-recon PROFILE=legacy  # Classroom legacy profile (synthetic secrets + SA token)
 make alerts                                       # Fetch CI-filtered alerts (uses operator token)
 make logs-falco                                   # Stream Falco eBPF sensor logs
 make logs-proxy                                   # Stream Egress Proxy logs
 make logs-console                                 # Stream IDS Console logs
 make reload-rules                                 # Re-apply Falco config/rules and restart DaemonSet
-make test-offline                                 # Fast Python unit tests (manifests, auth, Watch, SLSA, redaction)
+make test-offline                                 # Fast Python unit tests (live :ro source mounts, no rebuild needed)
 make test-netpol                                  # Lab 09: Baseline -> Enforced -> Cleanup NetworkPolicy proof
-make deploy-buildkit                              # Lab 13: Deploy optional remote BuildKit worker in ci-builders
-make test-buildkit                                # Lab 13: Run concurrent BuildKit builds & coverage check
+make deploy-buildkit                              # Lab 13: Deploy optional Python simulation of remote BuildKit worker
+make test-buildkit                                # Lab 13: Run concurrent BuildKit simulation & coverage check
 make smoke-test                                   # Live end-to-end verification (16 cases + auth + cleanup)
 make study-guide                                  # Serve study-guide/index.html privately over Tailscale HTTPS
 make study-guide-stop                             # Stop the study guide server and disable Tailscale Serve
@@ -188,5 +190,5 @@ Open `https://<your-host>.ts.net/ci-ids` on your iPhone (tailnet-only, no LAN or
 10. [Lab 10 — Response Timing, UID Preconditions & Retries](labs/10-response-timing-and-retries.md)
 11. [Lab 11 — Sensor Outages & Telemetry Redaction](labs/11-sensor-outages-and-redaction.md)
 12. [Lab 12 — Concurrent Jobs, IP Reuse & Alert Attribution](labs/12-concurrent-jobs-and-attribution.md)
-13. [Lab 13 — Optional Remote BuildKit Worker (`ci-builders`)](labs/13-remote-buildkit-worker.md)
+13. [Lab 13 — Optional Python Simulation of Remote BuildKit Worker (`ci-builders`)](labs/13-remote-buildkit-worker.md)
 14. [Lab 14 — Artifact Promotion & SLSA v1.2-Aligned Ed25519 DSSE](labs/14-artifact-promotion-and-slsa.md)
