@@ -126,3 +126,4 @@ Open `https://<your-host>.ts.net/ci-ids` on your iPhone (tailnet-only, no LAN or
 5. [Lab 05 — Automated Quarantine & Runner Hardening](labs/05-automated-response-and-hardening.md)
 6. [Lab 06 — Evasion Variants, Severity Tiers & Pre-Kill Forensics](labs/06-evasion-and-forensics.md)
 7. [Lab 07 — Realistic Supply-Chain Attacks, Context Tuning & Covert Channels](labs/07-realistic-supply-chain-and-covert-channels.md)
+8. [Lab 08 — Deep Dive: `kind` vs. GKE vs. EKS (Defender & Offender Threat Model)](labs/08-kind-vs-gke-vs-eks-threat-model.md)

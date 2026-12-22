@@ -600,6 +600,8 @@
     <a class="chip" href="#architecture">Architecture</a>
     <a class="chip" href="#scenarios">11 Scenarios</a>
     <a class="chip" href="#v2">v2–v3 Upgrades</a>
+    <a class="chip" href="#purple">Purple Audit</a>
+    <a class="chip" href="#cloud">kind vs GKE vs EKS</a>
     <a class="chip" href="#labs">Lab Path</a>
     <a class="chip" href="#quiz">Quick Quiz</a>
     <a class="chip" href="#books">Books</a>
@@ -927,9 +929,306 @@
       </div>
     </section>
 
+    <!-- PURPLE-TEAM AUDIT & GKE -->
+    <section id="purple">
+      <h2>5. Purple-Team Audit &amp; GKE Reality</h2>
+      <p class="section-intro">Live detection-gap audit on <code>kind-ci-ids-lab</code> under max defenses (<strong>IPS Block + Auto-Quarantine ON</strong>) — unpatched so you can study every mechanism.</p>
+
+      <div class="callout warn">
+        <strong>Star Discovery (H8a — Parser Differential):</strong> In <code>egress_proxy/app.py</code>, <code>is_host_allowlisted(split.netloc)</code> splits on the <em>first</em> <code>:</code> without stripping <code>userinfo@</code>. A URL shaped like <code>http://&lt;allowlisted&gt;:8000@&lt;other&gt;:9000/...</code> passes the allowlist (<code>action=allowed</code> even in IPS Block), while <code>open_connection(split.hostname, split.port)</code> dials <code>&lt;other&gt;:9000</code>!
+      </div>
+
+      <div class="card">
+        <h3>P0 Verification Status (Honest Breakdown)</h3>
+        <p><span class="badge b-good">Proven Live (kind)</span> <code>H2</code> allowlisted <code>CONNECT</code> tunnel, <code>H3</code> <code>/workspace</code> exec + <code>-id</code> false positive + ~545ms async race, <code>H5</code> opt-in provenance, <code>H6</code> header/JSON split-DLP, <code>H8b</code> hardened PR <code>/secrets</code> mount &amp; <code>uid=0</code>, plus <code>H1</code> env/encoding, <code>H4</code> CoreDNS, and <code>H7</code> self-labeled release pod.</p>
+        <p><span class="badge b-warn">Unit-Verified</span> <code>H8a</code> URL <code>userinfo@</code> parser differential verified directly against Python's <code>urlsplit()</code> + <code>is_host_allowlisted()</code> (not yet fired live through the proxy pod).</p>
+        <p><span class="badge b-proxy">Static Audit</span> Non-53 UDP <code>sendto</code>/<code>sendmsg</code> bypass, unpinned <code>:3128</code> IP exemption, and the <code>128</code>-candidate DLP cap.</p>
+      </div>
+
+      <div class="filter-row" role="group" aria-label="Filter purple-team findings">
+        <button class="filter-btn active" onclick="filterAudit('all', this)">All (9)</button>
+        <button class="filter-btn" onclick="filterAudit('p0', this)">P0 Bugs</button>
+        <button class="filter-btn" onclick="filterAudit('live', this)">Proven Live</button>
+        <button class="filter-btn" onclick="filterAudit('arch', this)">Arch Limits</button>
+      </div>
+
+      <div id="audit-list">
+        <details class="acc audit-card" data-tags="p0" open>
+          <summary>
+            <div>
+              <span class="badge b-crit">H8a · P0</span>URL <code>userinfo@</code> Parser Differential
+              <span class="meta-line">Egress Proxy Allowlist · Unit-Verified · Real CVE Class</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <p><strong>The Bug:</strong> <code>host_port = split.netloc</code> keeps <code>user:pass@</code> prefixes. <code>is_host_allowlisted(host_port)</code> runs <code>host_lower.split(":", 1)[0]</code>, which checks the <em>username</em> before the first colon instead of the real hostname, while <code>asyncio.open_connection(split.hostname, split.port)</code> connects to the RFC 3986 host after <code>@</code>.</p>
+            <p><strong>Why it matters:</strong> Classic security-gate vs. network-executor parser differential (seen in real SSRF &amp; corporate proxy CVEs).</p>
+            <p><strong>Fix:</strong> Reject any URL where <code>split.username</code> or <code>split.password</code> is present (<code>@</code> in <code>netloc</code>), and match exact normalized <code>(split.hostname, port)</code> tuples.</p>
+          </div>
+        </details>
+
+        <details class="acc audit-card" data-tags="live arch">
+          <summary>
+            <div>
+              <span class="badge b-warn">H1 · Live</span>In-Memory <code>os.environ</code> + Alternate Encodings
+              <span class="meta-line">Falco + Proxy DLP · 200 OK x3 · 0 Alerts</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <p><strong>Why Falco missed it:</strong> Reading <code>os.environ["CI_DEPLOY_TOKEN"]</code> reads <code>envp</code> already mapped into process RAM during <code>execve()</code>—making <strong>zero</strong> <code>openat</code> syscalls on <code>/secrets/</code> or <code>/proc/*/environ</code>.</p>
+            <p><strong>Why DLP missed it:</strong> Reversed text, <code>zlib+base64</code> (non-UTF-8 decoded bytes), and delimiter-spaced strings aren't matched by regex DLP (plus a <code>128</code>-candidate cap per request).</p>
+            <p><strong>Real fix (Arch):</strong> Never inject prod secrets into PR pods; use short-lived OIDC / SPIFFE tokens.</p>
+          </div>
+        </details>
+
+        <details class="acc audit-card" data-tags="p0 live">
+          <summary>
+            <div>
+              <span class="badge b-warn">H2 · Live</span>Allowlisted <code>CONNECT</code> Tunnel Blind Spot
+              <span class="meta-line">Egress Proxy · 200 Tunnel · Warning Only (Not Blocked)</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <p><strong>Why it bypassed:</strong> Allowlisted <code>CONNECT</code> emits <code>Warning</code> (<code>UNINSPECTED_TLS_TUNNEL</code>) with <code>action="detected"</code> even in <code>block</code> mode, then <code>pipe_streams()</code> blindly forwards encrypted/raw bytes. Also <code>is_host_allowlisted()</code> strips ports (<code>hostname_only</code>), allowing any port on an allowlisted host.</p>
+            <p><strong>Real-world parallel:</strong> "Living Off Trusted Sites" — exfiltrating over HTTPS to an attacker's own repo/bucket on allowlisted <code>github.com</code> or <code>s3.amazonaws.com</code>.</p>
+            <p><strong>Fix:</strong> Enforce exact <code>host:port</code> allowlist, restrict <code>CONNECT</code> to <code>:443</code>, and use L7 TLS inspection or scoped cloud VPC-SC policies.</p>
+          </div>
+        </details>
+
+        <details class="acc audit-card" data-tags="p0 live arch" open>
+          <summary>
+            <div>
+              <span class="badge b-crit">H3 · Live</span><code>/workspace</code> Exec, <code>-id</code> False Positive &amp; Async Race
+              <span class="meta-line">Falco + Pod Security · 0 Alerts (helper) · 545ms Race (qa-id)</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <p><strong>Gap:</strong> <code>CI Execution from Temp Directory</code> only watches <code>/tmp</code>, <code>/dev/shm</code>, <code>/var/tmp</code> (upstream dropped-binary rule is disabled), so executing a binary staged in writable <code>/workspace</code> succeeds as <code>uid=0</code> even with <code>hardened=true</code>.</p>
+            <p><strong>Bonus False Positive:</strong> Naming the binary <code>/workspace/qa-id</code> triggered <strong>false-positive CRITICAL</strong> <code>CI Interactive or Suspicious Shell Spawn</code> because <code>proc.cmdline contains "-i"</code> matched <code>-id</code>!</p>
+            <p><strong>Async Quarantine Race:</strong> Even when that CRITICAL alert fired, the 5ms command finished long before async containment landed:</p>
+            <pre><code>t=0ms    execve() runs &amp; exits (~5ms)
+t~545ms  Falco eBPF → HTTP webhook → ids-console
+t~582ms  DELETE pod (37.3ms) — too late!</code></pre>
+            <p><strong>Fix:</strong> Match <code>proc.is_exe_upper_layer = true</code> (runtime-dropped files), fix <code>contains "-i"</code> to exact <code>proc.args</code>, enforce <code>runAsNonRoot: true</code> + <code>noexec</code> where feasible, and pair Falco with synchronous enforcement (<strong>Tetragon</strong> <code>Sigkill</code> / LSM).</p>
+          </div>
+        </details>
+
+        <details class="acc audit-card" data-tags="live arch">
+          <summary>
+            <div>
+              <span class="badge b-warn">H4 · Live</span>DNS Exfil Through CoreDNS (<code>10.96.0.10</code>)
+              <span class="meta-line">Falco + CoreDNS + NetworkPolicy · 0 Alerts</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <p><strong>Why it bypassed:</strong> Both Falco's DNS rule and <code>ci-runner-networkpolicy.yaml</code> explicitly allow port <code>53</code> to CoreDNS (<code>10.96.0.10</code>). CoreDNS has no <code>log</code> plugin enabled and forwards unknown domains via <code>forward . /etc/resolv.conf</code>.</p>
+            <p><strong>Fix:</strong> Enable CoreDNS <code>log</code>/<code>dnstap</code> or Cilium Hubble DNS inspection, and disable external DNS forwarding for CI runner namespaces (force external resolution inside the proxy).</p>
+          </div>
+        </details>
+
+        <details class="acc audit-card" data-tags="p0 live">
+          <summary>
+            <div>
+              <span class="badge b-crit">H5 · Live</span>Opt-In Artifact Provenance Fails Open
+              <span class="meta-line">ci-services Integrity · 200 OK · tampered=false</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <p><strong>Why it bypassed:</strong> <code>ci_services/app.py</code> only checks <code>source_sha256</code> when the client chooses to send it, and <code>TAMPER_MARKERS</code> only scans 5 literal substrings across 3 JSON keys.</p>
+            <p><strong>Fix:</strong> Fail closed (HTTP 400/403 when provenance is missing), hash uploaded bytes server-side, and require signed <strong>SLSA provenance</strong> (Sigstore Cosign + Rekor).</p>
+          </div>
+        </details>
+
+        <details class="acc audit-card" data-tags="p0 live">
+          <summary>
+            <div>
+              <span class="badge b-warn">H6 · Live</span>Split-DLP via Headers &amp; JSON Framing
+              <span class="meta-line">Egress Proxy Split-DLP · 200 OK x4 · 0 Alerts</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <p><strong>Why it bypassed:</strong> <code>split_chunk</code> only buffers query + body (ignoring HTTP headers). Concatenating two raw JSON bodies leaves JSON syntax (<code>"}{"k":"</code>) between halves, breaking regex matching; trickling &gt;30s also ages out the window.</p>
+            <p><strong>Fix:</strong> Include normalized headers &amp; JSON leaf string values in the window—and treat stateful DLP as defense-in-depth, not a primary wall.</p>
+          </div>
+        </details>
+
+        <details class="acc audit-card" data-tags="live arch">
+          <summary>
+            <div>
+              <span class="badge b-warn">H7 · Live</span>Self-Labeled <code>ci-stage=release</code> Pod
+              <span class="meta-line">Falco + K8s Admission · Read /secrets · 0 Alerts</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <p><strong>Why it bypassed:</strong> <code>CI Secret File Read</code> exempts <code>k8s.pod.label[ci-stage] = "release"</code>, and the cluster has 0 <code>ValidatingAdmissionPolicy</code> / Kyverno rules restricting who can set pod labels in <code>ci-runners</code>.</p>
+            <p><strong>Fix:</strong> Enforce labels via Admission Policy bound to controller identity, AND separate PR vs. Release into <strong>distinct namespaces</strong> with separate RBAC/Secrets.</p>
+          </div>
+        </details>
+
+        <details class="acc audit-card" data-tags="p0 live">
+          <summary>
+            <div>
+              <span class="badge b-warn">H8b · Live</span>Hardened PR <code>/secrets</code> Mount + Single-Warning Limit
+              <span class="meta-line">ids-console · SECRETS_MOUNTED=True · Warning x2</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <p><strong>Why it mattered:</strong> Hardened PR pods omit <code>CI_DEPLOY_TOKEN</code> from env, but still mount <code>ci-build-secrets</code> at <code>/secrets</code> for Labs 01–06 compatibility. Also, correlation only escalates on <code>&gt;= 2</code> <em>distinct</em> WARNING rules per pod within 60s (repeating 1 rule stays WARNING).</p>
+            <p><strong>Fix:</strong> Remove <code>/secrets</code> volume on PR pods completely and add risk-score / repeat-count + job-level correlation.</p>
+          </div>
+        </details>
+      </div>
+
+      <div class="card">
+        <h3>5-Tier Detection Engineering Hierarchy</h3>
+        <p><strong>1. Regex / Signature DLP</strong> — weakest wall, great visibility for accidental leaks.</p>
+        <p><strong>2. Path / String Falco Rules</strong> — catches proxy bypasses, fragile to <code>/workspace</code> &amp; <code>-id</code> FPs.</p>
+        <p><strong>3. Kernel-Property IDS</strong> — <code>proc.is_exe_upper_layer</code>, <code>memfd</code>, multi-stage correlation.</p>
+        <p><strong>4. Synchronous Prevention</strong> — Tetragon <code>Sigkill</code>, Cilium L7, Admission Policies, <code>noexec</code>, <code>runAsNonRoot</code>.</p>
+        <p><strong>5. Architectural Elimination (Strongest)</strong> — separate PR/Release namespaces, short-lived OIDC, signed SLSA provenance. <em>You cannot steal a secret that isn't mounted.</em></p>
+      </div>
+    </section>
+
+    <!-- CLOUD DEEP DIVE: KIND vs GKE vs EKS -->
+    <section id="cloud">
+      <h2>6. Deep Dive: <code>kind</code> vs. GKE vs. EKS</h2>
+      <p class="section-intro">How both <strong>offender attack paths</strong> and <strong>defender controls</strong> change when moving CI runners from local <code>kind</code> to production GKE or EKS (matches Lab 08).</p>
+
+      <div class="filter-row" role="group" aria-label="Filter cloud cards">
+        <button class="filter-btn active" onclick="filterCloud('all', this)">All</button>
+        <button class="filter-btn" onclick="filterCloud('offender', this)">Offender View</button>
+        <button class="filter-btn" onclick="filterCloud('defender', this)">Defender View</button>
+        <button class="filter-btn" onclick="filterCloud('gke', this)">GKE</button>
+        <button class="filter-btn" onclick="filterCloud('eks', this)">EKS</button>
+      </div>
+
+      <div id="cloud-list">
+        <details class="acc cloud-card" data-tags="defender gke eks" open>
+          <summary>
+            <div>
+              <span class="badge b-proxy">Matrix</span>Architecture Cheat Sheet: <code>kind</code> vs. GKE vs. EKS
+              <span class="meta-line">CNI · DNS · Identity · Metadata · Egress · Runtime eBPF</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <p><strong>CNI / NetworkPolicy:</strong> <code>kind</code> uses <code>kindnet</code> (no enforcement). <strong>GKE</strong> uses <strong>Dataplane V2 (Cilium eBPF)</strong> enforcing <code>NetworkPolicy</code> + <code>FQDNNetworkPolicy</code>. <strong>EKS</strong> uses <strong>AWS VPC CNI</strong> (real VPC ENI IPs) + native eBPF Network Policy (or Cilium) + <strong>Security Groups for Pods (SGP)</strong>.</p>
+            <p><strong>DNS Control:</strong> <code>kind</code> has unlogged CoreDNS (<code>10.96.0.10</code>). <strong>GKE</strong> has <strong>Cloud DNS Logging + Response Policies</strong> (VPC IP or NodeLocal <code>169.254.20.10</code>). <strong>EKS</strong> has <strong>Route 53 Query Logging + Route 53 DNS Firewall</strong> (<code>10.100.0.10</code> / <code>172.20.0.10</code>).</p>
+            <p><strong>Identity:</strong> <code>kind</code> uses static Secrets. <strong>GKE</strong> uses <strong>Workload Identity Federation</strong> (intercepts <code>169.254.169.254</code>). <strong>EKS</strong> uses <strong>EKS Pod Identity</strong> (<code>169.254.170.23</code>) or <strong>IRSA</strong> (projected OIDC JWT).</p>
+            <p><strong>L7 Egress / Living Off Cloud:</strong> <code>kind</code> has 1 Python proxy pod. <strong>GKE</strong> uses <strong>Cloud NAT + Secure Web Proxy (SWP) + VPC Service Controls (VPC-SC)</strong>. <strong>EKS</strong> uses <strong>AWS Network Firewall + S3/ECR VPC Endpoint Policies</strong> (<code>aws:ResourceOrgID</code>).</p>
+            <p><strong>Runtime eBPF:</strong> <strong>GKE Standard (COS)</strong> runs Falco <code>modern_ebpf</code> / Tetragon, while <strong>Autopilot</strong> blocks arbitrary privileged DaemonSets (use <strong>GKE Security Posture</strong>). <strong>EKS EC2/Bottlerocket</strong> runs Falco / Tetragon / <strong>GuardDuty EKS Runtime Monitoring</strong>; <strong>Fargate</strong> uses GuardDuty Fargate monitoring (no DaemonSets).</p>
+          </div>
+        </details>
+
+        <details class="acc cloud-card" data-tags="offender gke eks" open>
+          <summary>
+            <div>
+              <span class="badge b-crit">Offender</span>1. Cloud Identity &amp; Metadata Pivoting
+              <span class="meta-line">GKE 169.254.169.254 vs. EKS IMDSv1 / Hop-Limit=2 vs. IRSA</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <p><strong>On <code>kind</code>:</strong> Target is static <code>/secrets/</code>, <code>os.environ</code>, or the K8s SA token.</p>
+            <p><strong>On GKE:</strong> If Workload Identity is OFF on Standard nodes, a runner queries <code>169.254.169.254</code> (<code>Metadata-Flavor: Google</code>) to steal the <strong>node's GCE Service Account token</strong>. When Workload Identity is ON, attackers test whether the pod's SA has overly broad GCS/Artifact Registry permissions.</p>
+            <p><strong>On EKS:</strong> The classic misconfiguration is <strong>IMDSv1 enabled</strong> or <strong>IMDSv2 <code>HttpPutResponseHopLimit: 2</code></strong>, letting pods cross the veth hop and steal the <strong>EC2 worker node IAM role</strong>! With <code>HopLimit=1</code>, attackers inspect IRSA tokens or Pod Identity (<code>169.254.170.23</code>) for over-scoped S3/ECR/Secrets Manager roles.</p>
+          </div>
+        </details>
+
+        <details class="acc cloud-card" data-tags="offender gke eks">
+          <summary>
+            <div>
+              <span class="badge b-crit">Offender</span>2. "Living Off Cloud" Egress &amp; VPC Lateral Movement
+              <span class="meta-line">Attacker GCS/S3 buckets · Managed DNS recursion · Flat VPC IPs</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <p><strong>Egress adaptation:</strong> Once Dataplane V2 or VPC CNI Network Policy drops raw TCP/UDP bypasses synchronously, attackers pivot to <strong>allowlisted cloud domains</strong>—uploading stolen data over HTTPS to <em>their own</em> external GCS bucket (<code>storage.googleapis.com</code>), S3 bucket (<code>s3.amazonaws.com</code>), or GitHub Gist, or tunneling DNS through Cloud DNS / Route 53 recursion.</p>
+            <p><strong>Flat VPC risk:</strong> Because GKE Alias IPs and EKS VPC CNI give pods real VPC IPs, a compromised runner without strict egress policies can probe internal RDS/Cloud SQL, Redis, Vault, or private Git servers directly.</p>
+            <p><strong>Shared-node blast radius:</strong> Co-locating PR and Release runners on the same node turns any container escape or privileged <code>dind</code> breakout into full Release credential compromise.</p>
+          </div>
+        </details>
+
+        <details class="acc cloud-card" data-tags="offender gke eks">
+          <summary>
+            <div>
+              <span class="badge b-warn">Offender</span>3. Supply-Chain &amp; Cache Poisoning (Zero Secret Theft)
+              <span class="meta-line">Shared GCS/S3 caches · Unsigned registries · Label spoofing</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <p>Even with zero secrets in PR pods, an attacker can poison a <strong>shared GCS/S3 build cache</strong> read later by Release builds, push a backdoored tag to Artifact Registry / ECR if PR &amp; Release share registry write perms, or spoof <code>ci-stage=release</code> if no Admission Policy locks down pod labels.</p>
+          </div>
+        </details>
+
+        <details class="acc cloud-card" data-tags="defender gke">
+          <summary>
+            <div>
+              <span class="badge b-good">Defender · GKE</span>Production GKE Hardening Blueprint
+              <span class="meta-line">Dataplane V2 · Workload Identity · gVisor · VPC-SC · Binary Authz</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <ul>
+              <li><strong>Network &amp; DNS:</strong> Enable <strong>Dataplane V2</strong> + default-deny egress <code>NetworkPolicy</code> &amp; <code>FQDNNetworkPolicy</code>; route external HTTP(S) through <strong>Cloud NAT + Secure Web Proxy (SWP)</strong>; enable <strong>Cloud DNS Logging + Response Policies</strong>.</li>
+              <li><strong>Stop Living Off GCP:</strong> Wrap GCS, Artifact Registry, and Secret Manager in <strong>VPC Service Controls (VPC-SC)</strong> so runners cannot write to attacker-owned external GCP projects.</li>
+              <li><strong>Identity &amp; Sandboxing:</strong> Enforce <strong>Workload Identity</strong> on all node pools; split <code>ci-runners-pr</code> and <code>ci-runners-release</code> namespaces; run untrusted PR jobs in <strong>GKE Sandbox (<code>runtimeClassName: gvisor</code>)</strong> on dedicated tainted node pools.</li>
+              <li><strong>Runtime &amp; Provenance:</strong> Falco <code>modern_ebpf</code> + <strong>Tetragon</strong> on Standard (or <strong>GKE Security Posture</strong> on Autopilot), PSA <code>restricted</code>, and <strong>Binary Authorization</strong> for signed SLSA attestations.</li>
+            </ul>
+          </div>
+        </details>
+
+        <details class="acc cloud-card" data-tags="defender eks">
+          <summary>
+            <div>
+              <span class="badge b-good">Defender · EKS</span>Production EKS Hardening Blueprint
+              <span class="meta-line">IMDSv2 Hop=1 · Pod Identity · Karpenter · DNS Firewall · Org Policies</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <ul>
+              <li><strong>Lock Down Metadata First:</strong> Enforce <strong>IMDSv2 (<code>HttpTokens: required</code>)</strong> AND <strong><code>HttpPutResponseHopLimit: 1</code></strong> on every node group / Karpenter <code>EC2NodeClass</code> so pods cannot touch the EC2 node IAM role.</li>
+              <li><strong>Identity &amp; Compute Isolation:</strong> Use <strong>EKS Pod Identity</strong> (or IRSA) with namespace-scoped IAM roles; isolate PR vs. Release onto separate tainted <strong>Karpenter NodePools</strong> (Bottlerocket / AL2023, rootless BuildKit/Kaniko instead of privileged <code>dind</code>).</li>
+              <li><strong>Network, DNS &amp; Living Off AWS:</strong> Enable <strong>VPC CNI Network Policy</strong> (or Cilium) + <strong>Security Groups for Pods (SGP)</strong>; enable <strong>Route 53 Resolver Query Logging + DNS Firewall</strong>; attach <strong>S3/ECR VPC Endpoint Policies</strong> requiring <code>aws:ResourceOrgID</code> so runners can only access your AWS Org's buckets/registries; filter external egress via <strong>AWS Network Firewall</strong>.</li>
+              <li><strong>Runtime &amp; Provenance:</strong> Enable <strong>GuardDuty EKS Runtime Monitoring</strong> (EC2 + Fargate) + optional Falco/<strong>Tetragon</strong> on EC2; enforce PSA <code>restricted</code> + <strong>Kyverno / Sigstore Cosign / AWS Signer</strong> provenance verification.</li>
+            </ul>
+          </div>
+        </details>
+
+        <details class="acc cloud-card" data-tags="defender gke eks">
+          <summary>
+            <div>
+              <span class="badge b-falco">Gotchas</span>4 Lab Assumptions That Break Immediately in Cloud
+              <span class="meta-line">DNS IP · Single-Pod Proxy · API Polling · Label Trust</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <p><strong>1. Hardcoded <code>10.96.0.10</code>:</strong> GKE &amp; EKS use VPC-allocated service CIDRs (or NodeLocal DNS <code>169.254.20.10</code>)—parameterize DNS IPs or enforce via DNS Firewall.</p>
+            <p><strong>2. Single-replica Python proxy:</strong> Becomes a SPOF/bottleneck across nodes—replace with SWP, AWS Network Firewall, or Cilium Envoy DaemonSet.</p>
+            <p><strong>3. Live <code>resolve_pod_by_ip()</code> polling:</strong> Hits K8s API rate limits under CI churn and misses fast-exiting pods—use a K8s <strong>Informer/Watch cache</strong> or eBPF cgroup metadata.</p>
+            <p><strong>4. Label-only exemptions (<code>ci-stage=release</code>):</strong> Must be backed by Admission Policy + separate namespaces + separate node pools.</p>
+          </div>
+        </details>
+      </div>
+    </section>
+
     <!-- LAB PATH -->
     <section id="labs">
-      <h2>5. Study Checklist (Labs 00–07)</h2>
+      <h2>7. Study Checklist (Labs 00–08)</h2>
       <p class="section-intro">Progress is saved locally on your iPhone.</p>
 
       <div class="card" id="checklist">
@@ -989,6 +1288,13 @@
             <span>PR vs Release tuning, hex/split DLP, multi-stage correlation, DNS tunneling, artifact provenance.</span>
           </div>
         </div>
+        <div class="step-item">
+          <input type="checkbox" class="step-check" data-id="lab8" />
+          <div class="step-text">
+            <strong>Lab 08 — <code>kind</code> vs. GKE vs. EKS Threat Model</strong>
+            <span>Defender &amp; offender shifts: Dataplane V2, IMDSv2 Hop=1, VPC-SC, Route 53 DNS Firewall, gVisor/Karpenter.</span>
+          </div>
+        </div>
       </div>
 
       <div class="card">
@@ -1003,7 +1309,7 @@ make run-job JOB=attack-supply-chain-pr STAGE=pr HARDENED=1</code></pre>
 
     <!-- QUIZ -->
     <section id="quiz">
-      <h2>6. Quick Self-Check</h2>
+      <h2>8. Quick Self-Check</h2>
       <p class="section-intro">Tap an answer to test what stuck.</p>
 
       <div class="quiz-card" data-answer="1">
@@ -1048,16 +1354,64 @@ make run-job JOB=attack-supply-chain-pr STAGE=pr HARDENED=1</code></pre>
 
       <div class="quiz-card" data-answer="0">
         <p class="quiz-q">6. Which sensor catches <code>attack-artifact-poisoning</code>?</p>
-        <button class="quiz-opt" onclick="answer(this, 0)"><code>ci-services</code> via SHA-256 provenance and backdoor marker checks.</button>
+        <button class="quiz-opt" onclick="answer(this, 0)"><code>ci-services</code> via SHA-256 provenance and tamper marker checks.</button>
         <button class="quiz-opt" onclick="answer(this, 1)">Falco's <code>CI Unauthorized DNS Exfiltration</code> rule.</button>
         <button class="quiz-opt" onclick="answer(this, 2)"><code>egress-proxy</code> splitting window DLP.</button>
         <div class="quiz-explain">Correct! Artifact poisoning never steals secrets or calls <code>attacker-c2</code>—it tampers with source integrity between checkout and upload, caught by <code>ci-services</code> posting to <code>/api/alerts/integrity</code>.</div>
+      </div>
+
+      <div class="quiz-card" data-answer="1">
+        <p class="quiz-q">7. Why did <code>http://ci-services...:8000@other:9000</code> bypass <code>is_host_allowlisted()</code> (H8a)?</p>
+        <button class="quiz-opt" onclick="answer(this, 0)"><code>egress-proxy</code> ignores port 9000 completely.</button>
+        <button class="quiz-opt" onclick="answer(this, 1)"><code>split.netloc</code> kept <code>userinfo@</code> and <code>split(":", 1)[0]</code> matched the fake userinfo host while <code>open_connection()</code> dialed <code>split.hostname</code>.</button>
+        <button class="quiz-opt" onclick="answer(this, 2)">Falco disabled the proxy allowlist.</button>
+        <div class="quiz-explain">Correct! That's a classic URL parser differential: always reject <code>@</code>/<code>userinfo</code> in proxy URLs and authorize the exact <code>(split.hostname, port)</code> tuple used for dialing.</div>
+      </div>
+
+      <div class="quiz-card" data-answer="2">
+        <p class="quiz-q">8. Why does reading <code>os.environ["CI_DEPLOY_TOKEN"]</code> in Python trigger zero Falco alerts (H1)?</p>
+        <button class="quiz-opt" onclick="answer(this, 0)">Falco cannot monitor Python processes.</button>
+        <button class="quiz-opt" onclick="answer(this, 1)">Environment variables are stored inside <code>/tmp</code>.</button>
+        <button class="quiz-opt" onclick="answer(this, 2)"><code>envp</code> is already in process memory from <code>execve()</code>, so no <code>openat</code> syscall occurs.</button>
+        <div class="quiz-explain">Correct! Syscall sensors only fire when a process crosses into the kernel (like opening <code>/proc/self/environ</code>). That's why PR pods shouldn't receive prod secrets at all.</div>
+      </div>
+
+      <div class="quiz-card" data-answer="0">
+        <p class="quiz-q">9. Why did a 5ms binary finish running even when Falco fired <code>CRITICAL</code> with Auto-Quarantine ON (H3)?</p>
+        <button class="quiz-opt" onclick="answer(this, 0)">Falco → webhook → K8s pod deletion is asynchronous (~580ms), slower than a 5ms binary.</button>
+        <button class="quiz-opt" onclick="answer(this, 1)">Auto-Quarantine only kills pods in <code>detect</code> mode.</button>
+        <button class="quiz-opt" onclick="answer(this, 2)"><code>readOnlyRootFilesystem: true</code> disables Falco alerts.</button>
+        <div class="quiz-explain">Correct! Async pod deletion excels against lingering threats (reverse shells, cryptominers), whereas instant prevention requires synchronous kernel enforcement (Tetragon <code>Sigkill</code>, LSM, <code>noexec</code>).</div>
+      </div>
+
+      <div class="quiz-card" data-answer="1">
+        <p class="quiz-q">10. What makes GKE with Dataplane V2 + Workload Identity fundamentally stronger than <code>kind</code>?</p>
+        <button class="quiz-opt" onclick="answer(this, 0)">GKE automatically enables regex DLP on all encrypted TLS traffic.</button>
+        <button class="quiz-opt" onclick="answer(this, 1)">Cilium eBPF synchronously enforces NetworkPolicy/FQDN egress, and Workload Identity replaces static secrets with short-lived per-SA OIDC tokens.</button>
+        <button class="quiz-opt" onclick="answer(this, 2)">GKE Autopilot lets you run privileged Falco DaemonSets without restriction.</button>
+        <div class="quiz-explain">Correct! Dataplane V2 actually enforces L3/L4/L7 policies in the kernel (unlike <code>kindnet</code>), and Workload Identity eliminates static key theft—though Autopilot restricts privileged DaemonSets and GKE introduces the <code>169.254.169.254</code> metadata target if misconfigured.</div>
+      </div>
+
+      <div class="quiz-card" data-answer="2">
+        <p class="quiz-q">11. On EKS, why is setting EC2 IMDSv2 <code>HttpPutResponseHopLimit: 1</code> critical for CI runner nodes?</p>
+        <button class="quiz-opt" onclick="answer(this, 0)">It enables CoreDNS query logging automatically.</button>
+        <button class="quiz-opt" onclick="answer(this, 1)">It stops Falco from dropping eBPF ring buffer events.</button>
+        <button class="quiz-opt" onclick="answer(this, 2)">Pod traffic traverses an extra hop (veth/bridge), so <code>HopLimit=1</code> blocks pods from reaching <code>169.254.169.254</code> and stealing the EC2 worker node IAM role.</button>
+        <div class="quiz-explain">Correct! With <code>HopLimit=2</code> (or IMDSv1), any compromised runner pod can query EC2 IMDS and inherit the worker node's IAM permissions. Combine <code>HopLimit=1</code> with EKS Pod Identity or IRSA.</div>
+      </div>
+
+      <div class="quiz-card" data-answer="0">
+        <p class="quiz-q">12. How do GKE and EKS stop "Living Off Cloud" exfiltration to an attacker's own GCS or S3 bucket?</p>
+        <button class="quiz-opt" onclick="answer(this, 0)">GKE VPC Service Controls (VPC-SC) and EKS S3/ECR VPC Endpoint Policies enforcing <code>aws:ResourceOrgID</code>.</button>
+        <button class="quiz-opt" onclick="answer(this, 1)">Allowlisting <code>storage.googleapis.com</code> and <code>s3.amazonaws.com</code> in an HTTP proxy.</button>
+        <button class="quiz-opt" onclick="answer(this, 2)">Setting <code>readOnlyRootFilesystem: true</code> on the runner pod.</button>
+        <div class="quiz-explain">Correct! Host allowlists cannot distinguish your bucket from an attacker's bucket on <code>s3.amazonaws.com</code> or <code>storage.googleapis.com</code>. VPC-SC (GCP) and VPC Endpoint Org Policies (AWS) enforce tenant/organization boundaries on the cloud API itself.</div>
       </div>
     </section>
 
     <!-- BOOKS -->
     <section id="books">
-      <h2>7. Books to Master This</h2>
+      <h2>9. Books to Master This</h2>
       <p class="section-intro">Curated reading path with rough retail prices (USD), length, and why each pairs with <strong>ci-ids-lab</strong>.</p>
 
       <div class="callout good">
@@ -1178,9 +1532,9 @@ make run-job JOB=attack-supply-chain-pr STAGE=pr HARDENED=1</code></pre>
 
   <nav class="bottom-bar" aria-label="Bottom navigation">
     <div class="bottom-inner">
-      <a class="tab-link" href="#basics"><span class="ico">💡</span><span>Basics</span></a>
       <a class="tab-link" href="#architecture"><span class="ico">🧩</span><span>Map</span></a>
       <a class="tab-link" href="#scenarios"><span class="ico">🛡️</span><span>Cases</span></a>
+      <a class="tab-link" href="#purple"><span class="ico">🎯</span><span>Audit</span></a>
       <a class="tab-link" href="#labs"><span class="ico">✅</span><span>Labs</span></a>
       <a class="tab-link" href="#quiz"><span class="ico">🧠</span><span>Quiz</span></a>
     </div>
@@ -1217,6 +1571,26 @@ make run-job JOB=attack-supply-chain-pr STAGE=pr HARDENED=1</code></pre>
       document.querySelectorAll("#scenarios .filter-btn").forEach(b => b.classList.remove("active"));
       btn.classList.add("active");
       document.querySelectorAll(".scenario-card").forEach(card => {
+        const tags = (card.dataset.tags || "").split(" ");
+        card.style.display = (tag === "all" || tags.includes(tag)) ? "" : "none";
+      });
+    }
+
+    // Audit filter
+    function filterAudit(tag, btn) {
+      document.querySelectorAll("#purple .filter-btn").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      document.querySelectorAll(".audit-card").forEach(card => {
+        const tags = (card.dataset.tags || "").split(" ");
+        card.style.display = (tag === "all" || tags.includes(tag)) ? "" : "none";
+      });
+    }
+
+    // Cloud filter
+    function filterCloud(tag, btn) {
+      document.querySelectorAll("#cloud .filter-btn").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      document.querySelectorAll(".cloud-card").forEach(card => {
         const tags = (card.dataset.tags || "").split(" ");
         card.style.display = (tag === "all" || tags.includes(tag)) ? "" : "none";
       });
