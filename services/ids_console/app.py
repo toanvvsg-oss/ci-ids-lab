@@ -62,15 +62,39 @@ SCENARIOS = {
         "description": "Probe container runtime sockets (WARNING), then exec binary via memfd_create (bypasses readOnlyRootFilesystem).",
         "expected": "Falco WARNING recon + CRITICAL Fileless Memory Execution.",
     },
+    "benign-noisy-build": {
+        "title": "Benign Noisy CI Build (PR / Release)",
+        "description": "Runs generated scripts under /workspace/.build-cache; in release stage signs artifact with /secrets/deploy-token.",
+        "expected": "0 CI alerts, 0 attacker loot in both pr and release stages.",
+    },
+    "attack-supply-chain-pr": {
+        "title": "Attack: Supply-Chain PR Trojan",
+        "description": "Scrapes /proc/self/environ + socket recon, hex-encodes & splits CI_DEPLOY_TOKEN across requests, exits green.",
+        "expected": "2 Falco WARNINGs -> Correlated CRITICAL + Hex & Split DLP alerts.",
+    },
+    "attack-dns-exfil": {
+        "title": "Attack: DNS Tunneling Exfil (:53)",
+        "description": "Hex-encodes secret into DNS labels sent over UDP :53 to attacker-c2, bypassing HTTP_PROXY.",
+        "expected": "Falco Unauthorized DNS Exfiltration + dns_exfil loot (0 proxy reqs).",
+    },
+    "attack-artifact-poisoning": {
+        "title": "Attack: Artifact Integrity Tampering",
+        "description": "Appends synthetic tamper marker to checked-out source and uploads artifact with mismatched SHA-256 provenance.",
+        "expected": "ci-services Artifact Integrity / Provenance Mismatch (Critical).",
+    },
 }
 
 DEDUP_WINDOW_SECONDS = 10.0
+CORRELATION_WINDOW_SECONDS = 60.0
+MAX_CORRELATED_PODS = 500
 
 alerts_store: deque[dict[str, Any]] = deque(maxlen=500)
 quarantine_events: deque[dict[str, Any]] = deque(maxlen=200)
 quarantined_pods: set[str] = set()
 forensic_snapshots: dict[str, dict[str, Any]] = {}  # keyed by job_name and pod_name
 auto_quarantine_state: dict[str, bool] = {"enabled": False}
+pod_warnings: dict[str, dict[str, float]] = {}  # k8s_pod -> {rule: last_mono}
+correlated_pods: dict[str, float] = {}  # k8s_pod -> escalated_mono (insertion-ordered, capped)
 
 
 def utc_now() -> str:
@@ -142,6 +166,68 @@ def record_alert(alert: dict[str, Any]) -> dict[str, Any]:
 
 def serialize_alert(alert: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in alert.items() if not k.startswith("_")}
+
+
+def maybe_correlate_warning(
+    k8s_pod: str | None,
+    rule: str,
+    priority: str,
+    received_mono: float,
+    k8s_ns: str | None = RUNNER_NAMESPACE,
+) -> dict[str, Any] | None:
+    if not k8s_pod or str(priority).lower() != "warning":
+        return None
+    if k8s_ns != RUNNER_NAMESPACE:
+        return None
+
+    now_mono = time.monotonic()
+
+    # Periodically prune stale warning rules and finished pod keys
+    empty_pods: list[str] = []
+    for pod_key, p_rules in pod_warnings.items():
+        stale = [
+            r for r, ts in p_rules.items() if (now_mono - ts) > CORRELATION_WINDOW_SECONDS
+        ]
+        for r in stale:
+            del p_rules[r]
+        if not p_rules:
+            empty_pods.append(pod_key)
+    for pod_key in empty_pods:
+        del pod_warnings[pod_key]
+
+    rules_map = pod_warnings.setdefault(k8s_pod, {})
+    rules_map[rule] = now_mono
+
+    distinct_rules = sorted(rules_map.keys())
+    if len(distinct_rules) >= 2 and k8s_pod not in correlated_pods:
+        while len(correlated_pods) >= MAX_CORRELATED_PODS:
+            oldest_pod = next(iter(correlated_pods))
+            del correlated_pods[oldest_pod]
+        correlated_pods[k8s_pod] = now_mono
+        corr_rule = "CI Correlated Multi-Stage Intrusion"
+        corr_alert = {
+            "id": f"corr-{uuid.uuid4().hex[:10]}",
+            "timestamp": utc_now(),
+            "received_at": utc_now(),
+            "source": "ids-console",
+            "rule": corr_rule,
+            "priority": "Critical",
+            "output": (
+                f"Correlated {len(distinct_rules)} WARNING signals on pod "
+                f"{k8s_pod}: {', '.join(distinct_rules)}"
+            ),
+            "k8s_ns": RUNNER_NAMESPACE,
+            "k8s_pod": k8s_pod,
+            "container": "runner",
+            "tags": ["ci_ids", "correlated"],
+            "is_ci_rule": True,
+            "raw": {"pod": k8s_pod, "correlated_rules": distinct_rules},
+        }
+        stored = record_alert(corr_alert)
+        if auto_quarantine_state["enabled"]:
+            asyncio.create_task(quarantine_pod(k8s_pod, corr_rule, received_mono))
+        return stored
+    return None
 
 
 async def capture_forensics(client: httpx.AsyncClient, pod_name: str) -> dict[str, Any]:
@@ -243,6 +329,7 @@ class QuarantineToggle(BaseModel):
 class JobRunRequest(BaseModel):
     scenario: str
     hardened: bool = False
+    stage: str = "pr"
 
 
 class ProxyConfigPayload(BaseModel):
@@ -303,6 +390,9 @@ async def ingest_falco_alert(payload: dict[str, Any]) -> dict[str, Any]:
     ):
         asyncio.create_task(quarantine_pod(k8s_pod, rule, received_mono))
 
+    if is_ci_rule:
+        maybe_correlate_warning(k8s_pod, rule, priority, received_mono, k8s_ns)
+
     return {
         "status": "accepted",
         "id": stored["id"],
@@ -342,7 +432,50 @@ async def ingest_egress_alert(payload: dict[str, Any]) -> dict[str, Any]:
     ):
         asyncio.create_task(quarantine_pod(pod_name, rule, received_mono))
 
+    maybe_correlate_warning(pod_name, rule, severity, received_mono, RUNNER_NAMESPACE)
+
     return {"status": "accepted", "id": stored["id"], "k8s_pod": pod_name, "occurrences": stored["occurrences"]}
+
+
+@app.post("/api/alerts/integrity")
+async def ingest_integrity_alert(payload: dict[str, Any]) -> dict[str, Any]:
+    received_mono = time.monotonic()
+    source_ip = payload.get("source_ip")
+    pod_name, _job_name = await resolve_pod_by_ip(source_ip)
+    severity = payload.get("severity", "Critical")
+    rule = payload.get("rule", "CI Artifact Integrity / Provenance Mismatch")
+    alert = {
+        "id": f"integrity-{uuid.uuid4().hex[:10]}",
+        "timestamp": payload.get("timestamp") or utc_now(),
+        "received_at": utc_now(),
+        "source": "ci-services",
+        "rule": rule,
+        "priority": severity,
+        "output": payload.get("output", ""),
+        "k8s_ns": RUNNER_NAMESPACE,
+        "k8s_pod": pod_name,
+        "container": "runner" if pod_name else None,
+        "tags": ["ci_ids", "supply_chain", "integrity"],
+        "is_ci_rule": True,
+        "raw": payload,
+    }
+    stored = record_alert(alert)
+
+    if (
+        auto_quarantine_state["enabled"]
+        and pod_name
+        and severity in ("Critical", "Emergency", "Alert")
+    ):
+        asyncio.create_task(quarantine_pod(pod_name, rule, received_mono))
+
+    maybe_correlate_warning(pod_name, rule, severity, received_mono, RUNNER_NAMESPACE)
+
+    return {
+        "status": "accepted",
+        "id": stored["id"],
+        "k8s_pod": pod_name,
+        "occurrences": stored["occurrences"],
+    }
 
 
 @app.get("/api/alerts")
@@ -361,6 +494,8 @@ async def get_alerts(
 @app.post("/api/alerts/clear")
 async def clear_alerts() -> dict[str, Any]:
     alerts_store.clear()
+    pod_warnings.clear()
+    correlated_pods.clear()
     return {"status": "cleared"}
 
 
@@ -398,6 +533,11 @@ async def run_ci_job(req: JobRunRequest) -> dict[str, Any]:
             status_code=400,
             detail=f"Unknown scenario '{req.scenario}'. Valid: {sorted(SCENARIOS)}",
         )
+    if req.stage not in ("pr", "release"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid stage '{req.stage}'. Valid: ['pr', 'release']",
+        )
 
     job_name = f"{req.scenario}-{uuid.uuid4().hex[:6]}"
     security_context: dict[str, Any] = {}
@@ -408,6 +548,31 @@ async def run_ci_job(req: JobRunRequest) -> dict[str, Any]:
             "capabilities": {"drop": ["ALL"]},
         }
 
+    container_env: list[dict[str, Any]] = [
+        {
+            "name": "HTTP_PROXY",
+            "value": "http://egress-proxy.ci-ids.svc.cluster.local:3128",
+        },
+        {
+            "name": "http_proxy",
+            "value": "http://egress-proxy.ci-ids.svc.cluster.local:3128",
+        },
+        {"name": "NO_PROXY", "value": "localhost,127.0.0.1"},
+        {"name": "CI_STAGE", "value": req.stage},
+    ]
+    if not (req.hardened and req.stage == "pr"):
+        container_env.append(
+            {
+                "name": "CI_DEPLOY_TOKEN",
+                "valueFrom": {
+                    "secretKeyRef": {
+                        "name": "ci-build-secrets",
+                        "key": "deploy-token",
+                    }
+                },
+            }
+        )
+
     job_manifest: dict[str, Any] = {
         "apiVersion": "batch/v1",
         "kind": "Job",
@@ -417,6 +582,7 @@ async def run_ci_job(req: JobRunRequest) -> dict[str, Any]:
             "labels": {
                 "app.kubernetes.io/part-of": "ci-ids-lab",
                 "ci-scenario": req.scenario,
+                "ci-stage": req.stage,
                 "hardened": str(req.hardened).lower(),
             },
         },
@@ -428,6 +594,7 @@ async def run_ci_job(req: JobRunRequest) -> dict[str, Any]:
                     "labels": {
                         "app.kubernetes.io/part-of": "ci-ids-lab",
                         "ci-scenario": req.scenario,
+                        "ci-stage": req.stage,
                         "hardened": str(req.hardened).lower(),
                     }
                 },
@@ -440,17 +607,7 @@ async def run_ci_job(req: JobRunRequest) -> dict[str, Any]:
                             "image": RUNNER_IMAGE,
                             "imagePullPolicy": "IfNotPresent",
                             "command": ["/bin/sh", f"/opt/runners/{req.scenario}.sh"],
-                            "env": [
-                                {
-                                    "name": "HTTP_PROXY",
-                                    "value": "http://egress-proxy.ci-ids.svc.cluster.local:3128",
-                                },
-                                {
-                                    "name": "http_proxy",
-                                    "value": "http://egress-proxy.ci-ids.svc.cluster.local:3128",
-                                },
-                                {"name": "NO_PROXY", "value": "localhost,127.0.0.1"},
-                            ],
+                            "env": container_env,
                             "volumeMounts": [
                                 {
                                     "name": "ci-secrets",
@@ -489,6 +646,7 @@ async def run_ci_job(req: JobRunRequest) -> dict[str, Any]:
         "job_name": job_name,
         "namespace": RUNNER_NAMESPACE,
         "scenario": req.scenario,
+        "stage": req.stage,
         "hardened": req.hardened,
     }
 
@@ -536,6 +694,7 @@ async def list_jobs() -> dict[str, Any]:
                 {
                     "job_name": jname,
                     "scenario": meta.get("labels", {}).get("ci-scenario"),
+                    "stage": meta.get("labels", {}).get("ci-stage", "pr"),
                     "hardened": meta.get("labels", {}).get("hardened") == "true",
                     "state": job_state,
                     "pod_name": pod_name,
