@@ -20,4 +20,4 @@ COPY ids_console ./ids_console
 COPY runners /opt/runners
 RUN chmod +x /opt/runners/*.sh && mkdir -p /workspace
 
-EXPOSE 8000 8001 3128 9000 4444
+EXPOSE 8000 8001 3128 9000 4444 53/udp

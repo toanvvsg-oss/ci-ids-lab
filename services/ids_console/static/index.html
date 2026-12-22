@@ -120,6 +120,8 @@
     .b-warning { background: rgba(245, 158, 11, 0.2); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.4); }
     .b-falco { background: rgba(168, 85, 247, 0.2); color: #d8b4fe; border: 1px solid rgba(168, 85, 247, 0.4); }
     .b-egress { background: rgba(56, 189, 248, 0.2); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.4); }
+    .b-ci-services { background: rgba(20, 184, 166, 0.2); color: #5eead4; border: 1px solid rgba(20, 184, 166, 0.45); }
+    .b-ids-console { background: rgba(225, 29, 72, 0.24); color: #fda4af; border: 1px solid rgba(244, 63, 94, 0.6); }
     .b-ok { background: rgba(34, 197, 94, 0.18); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.35); }
     .alert-item, .list-item {
       border: 1px solid var(--border);
@@ -155,13 +157,24 @@
     @media (max-width: 900px) { .grid-2 { grid-template-columns: 1fr; } }
     .scroll-box { max-height: 390px; overflow-y: auto; }
     label.toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 0.82rem; cursor: pointer; }
+    select.stage-select {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 3px 6px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    select.stage-select:focus { outline: none; border-color: var(--accent); }
   </style>
 </head>
 <body>
   <header>
     <div>
       <h1>CI/CD Intrusion Detection System (IDS) Glass-Box Console</h1>
-      <div class="subtitle">Layer 1: Falco eBPF Syscall Sensor (<code>ci-runners</code>) &nbsp;|&nbsp; Layer 2: HTTP Egress Proxy IDS/IPS (<code>:3128</code>) &nbsp;|&nbsp; Active Response: Pod Auto-Quarantine</div>
+      <div class="subtitle">Layer 1: Falco eBPF (<code>ci-runners</code>) &nbsp;|&nbsp; Layer 2: Egress Proxy (<code>:3128</code>) &nbsp;|&nbsp; Layer 3: <code>ci-services</code> Provenance &amp; Correlation &nbsp;|&nbsp; Response: Auto-Quarantine</div>
     </div>
     <div class="controls">
       <div class="pill">
@@ -180,9 +193,17 @@
   <main>
     <div class="stack">
       <div class="card">
-        <div class="card-header">
+        <div class="card-header" style="flex-wrap:wrap;gap:8px;">
           <span>1. Launch CI Runner Job</span>
-          <label class="toggle"><input type="checkbox" id="chk-hardened" /> Hardened Pod</label>
+          <div class="controls" style="gap:8px;">
+            <label class="toggle">Stage
+              <select id="sel-stage" class="stage-select">
+                <option value="pr">PR</option>
+                <option value="release">Release</option>
+              </select>
+            </label>
+            <label class="toggle"><input type="checkbox" id="chk-hardened" /> Hardened Pod</label>
+          </div>
         </div>
         <div class="card-body">
           <div id="scenario-list"></div>
@@ -202,7 +223,7 @@
     <div class="stack">
       <div class="card">
         <div class="card-header">
-          <span>3. Unified Security Alerts (Falco eBPF + Egress Proxy)</span>
+          <span>3. Unified Security Alerts (Falco + Egress Proxy + CI Services + Correlation)</span>
           <div class="controls">
             <label class="toggle"><input type="checkbox" id="chk-ci-only" checked onchange="refreshAll()" /> CI Rules Only</label>
             <span class="meta" id="alerts-count">0 alerts</span>
@@ -261,10 +282,18 @@
       renderScenarioButtons();
     }
 
+    function sourceBadgeClass(source) {
+      if (source === "falco") return "b-falco";
+      if (source === "egress-proxy") return "b-egress";
+      if (source === "ci-services") return "b-ci-services";
+      if (source === "ids-console") return "b-ids-console";
+      return "b-warning";
+    }
+
     function renderScenarioButtons() {
       const el = document.getElementById("scenario-list");
       el.innerHTML = SCENARIOS.map(s => `
-        <button class="scenario-btn ${s.id === 'benign-build' ? 'primary' : ''}" onclick="runScenario('${esc(s.id)}')">
+        <button class="scenario-btn ${s.id.startsWith('benign-') ? 'primary' : ''}" onclick="runScenario('${esc(s.id)}')">
           <span class="scenario-title">${esc(s.title)}</span>
           <span class="scenario-desc">${esc(s.desc)}</span>
         </button>
@@ -273,17 +302,24 @@
 
     async function runScenario(scenario) {
       const hardened = document.getElementById("chk-hardened").checked;
+      const stage = document.getElementById("sel-stage").value;
       const statusEl = document.getElementById("launch-status");
-      statusEl.textContent = `Launching ${scenario} (hardened=${hardened})...`;
+      statusEl.textContent = `Launching ${scenario} (stage=${stage}, hardened=${hardened})...`;
       const res = await fetch("/api/jobs/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ scenario, hardened })
+        body: JSON.stringify({ scenario, hardened, stage })
       });
-      const data = await res.json();
+      let data = {};
+      try {
+        data = await res.json();
+      } catch (err) {
+        statusEl.textContent = `Error: HTTP ${res.status} (non-JSON response)`;
+        return;
+      }
       statusEl.textContent = res.ok
-        ? `Started Job ${data.job_name} (hardened=${data.hardened})`
-        : `Error: ${data.detail}`;
+        ? `Started Job ${data.job_name} (stage=${data.stage}, hardened=${data.hardened})`
+        : `Error: ${data.detail || ('HTTP ' + res.status)}`;
       setTimeout(refreshAll, 900);
     }
 
@@ -372,8 +408,8 @@
           <div class="alert-item">
             <div class="alert-top">
               <div>
-                <span class="badge ${a.source === 'falco' ? 'b-falco' : 'b-egress'}">${esc(a.source)}</span>
-                <span class="badge ${String(a.priority).toLowerCase() === 'critical' ? 'b-critical' : 'b-warning'}">${esc(a.priority)}</span>
+                <span class="badge ${sourceBadgeClass(a.source)}">${esc(a.source)}</span>
+                <span class="badge ${['critical', 'emergency', 'alert'].includes(String(a.priority || '').toLowerCase()) ? 'b-critical' : 'b-warning'}">${esc(a.priority)}</span>
                 ${(a.occurrences && a.occurrences > 1) ? `<span class="badge b-egress">x${esc(a.occurrences)}</span>` : ''}
                 <strong>${esc(a.rule)}</strong>
               </div>
@@ -396,7 +432,7 @@
               <strong>${esc(j.job_name)}</strong>
               <span class="badge ${j.state === 'Succeeded' ? 'b-ok' : (j.state === 'Quarantined' || j.state === 'Failed' ? 'b-critical' : 'b-warning')}">${esc(j.state)}</span>
             </div>
-            <div class="meta">pod=${esc(j.pod_name || 'gone')} (${esc(j.pod_phase)}) &middot; hardened=${j.hardened}</div>
+            <div class="meta">pod=${esc(j.pod_name || 'gone')} (${esc(j.pod_phase)}) &middot; stage=${esc(j.stage || 'pr')} &middot; hardened=${esc(j.hardened)}</div>
             <details ontoggle="if(this.open) showJobLogs('${esc(j.job_name)}')">
               <summary>Pod stdout</summary>
               <pre id="job-log-${esc(j.job_name)}">Expand to load...</pre>

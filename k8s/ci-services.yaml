@@ -25,6 +25,8 @@ spec:
           env:
             - name: APP_MODE
               value: "ci"
+            - name: IDS_CONSOLE_URL
+              value: "http://ids-console.ci-ids.svc.cluster.local:8000"
           ports:
             - containerPort: 8000
               name: http
@@ -80,11 +82,16 @@ spec:
               value: "attacker"
             - name: TCP_C2_PORT
               value: "4444"
+            - name: DNS_C2_PORT
+              value: "53"
           ports:
             - containerPort: 9000
               name: http
             - containerPort: 4444
               name: tcp-c2
+            - containerPort: 53
+              name: dns-c2
+              protocol: UDP
           readinessProbe:
             httpGet:
               path: /health
@@ -112,3 +119,7 @@ spec:
     - name: tcp-c2
       port: 4444
       targetPort: 4444
+    - name: dns-c2
+      port: 53
+      targetPort: 53
+      protocol: UDP

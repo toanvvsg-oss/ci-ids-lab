@@ -3,6 +3,7 @@ import base64
 import json
 import os
 import re
+import time
 from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -34,7 +35,11 @@ state: dict[str, Any] = {
     "allowlist": list(DEFAULT_ALLOWLIST),
 }
 
+SPLIT_WINDOW_SECONDS = 30.0
+SPLIT_WINDOW_MAXLEN = 20
+
 audit_logs: deque[dict[str, Any]] = deque(maxlen=500)
+recent_payloads: dict[str, deque[tuple[float, str]]] = {}
 
 
 def utc_now() -> str:
@@ -49,6 +54,25 @@ def redact_match(val: str) -> str:
 
 STD_B64_RE = re.compile(r"[A-Za-z0-9+/]{16,}={0,2}")
 URL_B64_RE = re.compile(r"[A-Za-z0-9_-]{16,}={0,2}")
+HEX_RE = re.compile(r"[0-9a-fA-F]{24,}")
+
+
+def _try_decode_hex(token: str) -> str | None:
+    if len(token) < 24 or len(token) > 4096 or len(token) % 2 != 0:
+        return None
+    try:
+        decoded = bytes.fromhex(token)
+    except ValueError:
+        return None
+    if not decoded:
+        return None
+    try:
+        text = decoded.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if not all(c.isprintable() or c in "\r\n\t" for c in text):
+        return None
+    return text
 
 
 def _try_decode_base64(token: str) -> str | None:
@@ -127,7 +151,78 @@ def scan_dlp(text: str) -> list[dict[str, str]]:
             for found in pattern.findall(decoded):
                 _add(name, found, "base64")
 
+    # 4. Hex-encoded candidate scan (trim 1 char on odd length to defeat 1-char shift bypass)
+    hex_candidates: set[str] = set()
+    for source_blob in (text, url_unquoted, url_decoded):
+        for candidate in HEX_RE.findall(source_blob):
+            if len(candidate) <= 4096:
+                if len(candidate) % 2 == 0:
+                    hex_candidates.add(candidate)
+                else:
+                    hex_candidates.add(candidate[:-1])
+                    hex_candidates.add(candidate[1:])
+            if len(hex_candidates) >= 128:
+                break
+        if len(hex_candidates) >= 128:
+            break
+
+    for candidate in hex_candidates:
+        decoded = _try_decode_hex(candidate)
+        if not decoded:
+            continue
+        for name, pattern in DLP_PATTERNS:
+            for found in pattern.findall(decoded):
+                _add(name, found, "hex")
+
     return matches
+
+
+def _check_split_dlp(source_ip: str, current_chunk: str) -> list[dict[str, str]]:
+    if not current_chunk:
+        return []
+    now_mono = time.monotonic()
+
+    # Evict expired entries and empty IP keys so memory stays bounded
+    stale_ips: list[str] = []
+    for ip, ip_dq in recent_payloads.items():
+        while ip_dq and (now_mono - ip_dq[0][0]) > SPLIT_WINDOW_SECONDS:
+            ip_dq.popleft()
+        if not ip_dq:
+            stale_ips.append(ip)
+    for ip in stale_ips:
+        recent_payloads.pop(ip, None)
+
+    dq = recent_payloads.setdefault(source_ip, deque(maxlen=SPLIT_WINDOW_MAXLEN))
+    prev_chunks = [chunk for _, chunk in dq]
+    dq.append((now_mono, current_chunk[:8192]))
+    if not prev_chunks:
+        return []
+
+    prev_joined = "".join(prev_chunks)
+    prev_joined_stripped = "".join(c.strip() for c in prev_chunks)
+    combined_raw = prev_joined + current_chunk
+    combined_stripped = prev_joined_stripped + current_chunk.strip()
+    found = scan_dlp(combined_raw)
+    if not found and combined_stripped != combined_raw:
+        found = scan_dlp(combined_stripped)
+    if not found:
+        return []
+
+    # Reset this IP's window once matched so benign follow-ups don't re-alert
+    # and a subsequent second split secret within 30s is still detected.
+    dq.clear()
+    recent_payloads.pop(source_ip, None)
+
+    split_matches: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for m in found:
+        key = (m["pattern"], m["sample"])
+        if key not in seen:
+            seen.add(key)
+            split_matches.append(
+                {"pattern": m["pattern"], "sample": m["sample"], "encoding": "split"}
+            )
+    return split_matches
 
 
 def is_host_allowlisted(host_header: str) -> bool:
@@ -282,7 +377,18 @@ async def handle_proxy_client(
         if method == "CONNECT":
             host_port = target
             host, _, port_str = host_port.partition(":")
-            port = int(port_str or "443")
+            try:
+                port = int(port_str or "443")
+                if not (1 <= port <= 65535):
+                    raise ValueError("port out of range")
+            except ValueError:
+                await send_proxy_error(
+                    client_writer,
+                    400,
+                    "Bad Request",
+                    {"error": f"Invalid CONNECT port: {port_str!r}"},
+                )
+                return
             path = "/"
             full_url = f"https://{host_port}"
         else:
@@ -299,21 +405,38 @@ async def handle_proxy_client(
         allowlisted = is_host_allowlisted(host_port or host)
         headers_blob = "\n".join(f"{k}: {v}" for k, v in headers)
         body_text = body.decode("utf-8", errors="replace")
-        dlp_matches = scan_dlp(f"{full_url}\n{headers_blob}\n{body_text}")
+        current_payload = f"{full_url}\n{headers_blob}\n{body_text}"
+        dlp_matches = scan_dlp(current_payload)
+        split_detected = False
+        if not dlp_matches and method != "CONNECT":
+            query_text = urlsplit(full_url).query or ""
+            split_chunk = (
+                f"{query_text}{body_text}"
+                if (query_text and body_text)
+                else (body_text or query_text)
+            )
+            split_matches = _check_split_dlp(source_ip, split_chunk)
+            if split_matches:
+                dlp_matches = split_matches
+                split_detected = True
 
         reasons: list[str] = []
         if not allowlisted:
             reasons.append("UNALLOWLISTED_DOMAIN")
+        elif method == "CONNECT":
+            reasons.append("UNINSPECTED_TLS_TUNNEL")
         if dlp_matches:
             reasons.append("SECRET_EXFIL_DLP")
-            if any(m.get("encoding") in ("base64", "url") for m in dlp_matches):
+            if any(m.get("encoding") in ("base64", "url", "hex") for m in dlp_matches):
                 reasons.append("ENCODED_SECRET_EXFIL_DLP")
+            if split_detected:
+                reasons.append("SPLIT_SECRET_EXFIL_DLP")
 
         mode = state["mode"]
         suspicious = len(reasons) > 0
         if not suspicious:
             action = "allowed"
-        elif mode == "block":
+        elif mode == "block" and reasons != ["UNINSPECTED_TLS_TUNNEL"]:
             action = "blocked"
         else:
             action = "detected"
@@ -334,15 +457,23 @@ async def handle_proxy_client(
         audit_logs.appendleft(entry)
 
         if suspicious:
+            if "SPLIT_SECRET_EXFIL_DLP" in reasons:
+                alert_rule = "Egress Split-Secret Exfiltration (DLP)"
+                alert_severity = "Critical"
+            elif "SECRET_EXFIL_DLP" in reasons:
+                alert_rule = "Egress Secret Exfiltration (DLP)"
+                alert_severity = "Critical"
+            elif "UNALLOWLISTED_DOMAIN" in reasons:
+                alert_rule = "Egress Unallowlisted Domain"
+                alert_severity = "Warning"
+            else:
+                alert_rule = "Egress Uninspected TLS Tunnel"
+                alert_severity = "Warning"
             alert_payload = {
                 "timestamp": entry["timestamp"],
                 "source": "egress-proxy",
-                "rule": (
-                    "Egress Secret Exfiltration (DLP)"
-                    if "SECRET_EXFIL_DLP" in reasons
-                    else "Egress Unallowlisted Domain"
-                ),
-                "severity": "Critical" if "SECRET_EXFIL_DLP" in reasons else "Warning",
+                "rule": alert_rule,
+                "severity": alert_severity,
                 "action": action,
                 "mode": mode,
                 "source_ip": source_ip,
@@ -398,8 +529,9 @@ async def handle_proxy_client(
             filtered_headers = [
                 (k, v)
                 for k, v in headers
-                if k.lower() not in ("proxy-connection", "connection")
+                if k.lower() not in ("proxy-connection", "connection", "x-forwarded-for")
             ]
+            filtered_headers.append(("X-Forwarded-For", source_ip))
             filtered_headers.append(("Connection", "close"))
             req_lines = [f"{method} {path} HTTP/1.1"]
             req_lines.extend(f"{k}: {v}" for k, v in filtered_headers)
@@ -473,4 +605,5 @@ async def get_logs(limit: int = 100) -> dict[str, Any]:
 @app.post("/api/logs/clear")
 async def clear_logs() -> dict[str, Any]:
     audit_logs.clear()
+    recent_payloads.clear()
     return {"status": "cleared"}

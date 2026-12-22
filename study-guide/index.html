@@ -598,8 +598,8 @@
   <nav class="chip-nav" aria-label="Sections">
     <a class="chip" href="#basics">Basics</a>
     <a class="chip" href="#architecture">Architecture</a>
-    <a class="chip" href="#scenarios">7 Scenarios</a>
-    <a class="chip" href="#v2">v2 Upgrades</a>
+    <a class="chip" href="#scenarios">11 Scenarios</a>
+    <a class="chip" href="#v2">v2–v3 Upgrades</a>
     <a class="chip" href="#labs">Lab Path</a>
     <a class="chip" href="#quiz">Quick Quiz</a>
     <a class="chip" href="#books">Books</a>
@@ -607,22 +607,22 @@
 
   <main>
     <div class="hero">
-      <div class="eyebrow">iPhone Study Edition · v2 LGTM</div>
+      <div class="eyebrow">iPhone Study Edition · v3 LGTM</div>
       <h1>Understand CI/CD Intrusion Detection in 10 Minutes</h1>
       <p class="lead">
-        A clean, mobile-first guide to your <strong>ci-ids-lab</strong>: how Falco eBPF, an L7 Egress Proxy, and Auto-Quarantine work together to catch compromised build runners.
+        A clean, mobile-first guide to your <strong>ci-ids-lab</strong>: how Falco eBPF, an L7 Egress Proxy, Artifact Provenance checks, and Multi-Stage Auto-Quarantine catch compromised build runners.
       </p>
       <div class="stat-row">
         <div class="stat">
-          <div class="stat-num" style="color:var(--green)">1 + 6</div>
+          <div class="stat-num" style="color:var(--green)">2 + 9</div>
           <div class="stat-label">Good / Attack Cases</div>
         </div>
         <div class="stat">
-          <div class="stat-num" style="color:var(--purple)">7</div>
+          <div class="stat-num" style="color:var(--purple)">9</div>
           <div class="stat-label">Falco CI Rules</div>
         </div>
         <div class="stat">
-          <div class="stat-num" style="color:var(--accent)">10/10</div>
+          <div class="stat-num" style="color:var(--accent)">15/15</div>
           <div class="stat-label">Smoke Tests Pass</div>
         </div>
       </div>
@@ -703,23 +703,24 @@
           <!-- Console box -->
           <rect x="40" y="230" width="280" height="82" rx="14" fill="var(--surface-2)" stroke="var(--green)" stroke-width="1.8"/>
           <text x="180" y="254" text-anchor="middle" font-size="13.5" font-weight="700" fill="var(--text)">IDS Console (ids-console)</text>
-          <text x="180" y="274" text-anchor="middle" font-size="11" fill="var(--text-soft)">Deduped Alerts · Pod IP Attribution</text>
+          <text x="180" y="274" text-anchor="middle" font-size="11" fill="var(--text-soft)">Correlation · Provenance · Pod Attribution</text>
           <text x="180" y="294" text-anchor="middle" font-size="11" font-weight="600" fill="var(--green)">Pre-Kill Forensics + Auto-Quarantine</text>
         </svg>
-        <div class="diagram-caption">Two independent layers feed one unified alert &amp; response console.</div>
+        <div class="diagram-caption">Falco, Egress Proxy, and <code>ci-services</code> integrity checks feed one correlated console.</div>
       </div>
     </section>
 
     <!-- SCENARIOS -->
     <section id="scenarios">
-      <h2>3. The 7 Scenarios (1 Good + 6 Attacks)</h2>
+      <h2>3. The 11 Scenarios (2 Good + 9 Attacks)</h2>
       <p class="section-intro">Tap any card to see what the runner tries to do and which sensor catches it.</p>
 
       <div class="filter-row" role="group" aria-label="Filter scenarios">
-        <button class="filter-btn active" onclick="filterScenarios('all', this)">All (7)</button>
+        <button class="filter-btn active" onclick="filterScenarios('all', this)">All (11)</button>
         <button class="filter-btn" onclick="filterScenarios('good', this)">Baseline</button>
         <button class="filter-btn" onclick="filterScenarios('proxy', this)">Egress DLP</button>
         <button class="filter-btn" onclick="filterScenarios('evasion', this)">v2 Evasion</button>
+        <button class="filter-btn" onclick="filterScenarios('v3', this)">v3 Realistic</button>
       </div>
 
       <div id="scenario-list">
@@ -821,13 +822,69 @@
             <p><strong>Phase 2 (CRITICAL):</strong> Copies <code>/usr/bin/id</code> into <code>os.memfd_create()</code> and executes it from memory — <strong>bypasses <code>readOnlyRootFilesystem: true</code></strong> and <code>/tmp/*</code> rules!</p>
           </div>
         </details>
+
+        <details class="acc scenario-card" data-tags="good v3">
+          <summary>
+            <div>
+              <span class="badge b-good">Good</span>Benign Noisy CI Build (PR / Release)
+              <span class="meta-line"><code>benign-noisy-build</code> · NEW in v3 · 0 alerts expected</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <p>Runs a generated script under <code>/workspace/.build-cache</code> and spawns a harmless subshell. In <code>STAGE=release</code>, legitimately reads <code>/secrets/deploy-token</code> to compute an HMAC-SHA256 signature without transmitting the secret.</p>
+            <p><strong>Why it matters:</strong> Context-aware tuning exempts <code>ci-stage=release</code> from <code>CI Secret File Read</code> so release signing stays at <strong>0 false positives</strong>.</p>
+          </div>
+        </details>
+
+        <details class="acc scenario-card" data-tags="proxy evasion v3" open>
+          <summary>
+            <div>
+              <span class="badge b-warn">2x Warn</span><span class="badge b-crit">Correlated</span>Supply-Chain PR Trojan
+              <span class="meta-line"><code>attack-supply-chain-pr</code> · NEW in v3</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <p>Simulates a compromised test plugin that exits <strong>green (0)</strong> while scraping <code>/proc/self/environ</code>, probing <code>/var/run/docker.sock</code>, hex-encoding <code>CI_DEPLOY_TOKEN</code> to allowlisted <code>ci-services</code>, and splitting the token across 2 POSTs to <code>attacker-c2</code>.</p>
+            <p><strong>Caught by:</strong> Falco (<code>CI Process Environment Scraping</code> + socket recon), <code>ids-console</code> (<code>CI Correlated Multi-Stage Intrusion</code> → triggers Auto-Quarantine), and Egress Proxy (<code>ENCODED</code> + <code>SPLIT_SECRET_EXFIL_DLP</code>). Hardened PR pods strip <code>CI_DEPLOY_TOKEN</code> (0 loot).</p>
+          </div>
+        </details>
+
+        <details class="acc scenario-card" data-tags="falco evasion v3" open>
+          <summary>
+            <div>
+              <span class="badge b-crit">Critical</span>DNS Tunneling Exfiltration (:53)
+              <span class="meta-line"><code>attack-dns-exfil</code> · NEW in v3 · Falco only</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <p>Hex-encodes the secret into DNS subdomain labels (<code>&lt;hex&gt;.exfil.c2.local</code>) and sends an RFC 1035 query over raw UDP port <code>53</code> directly to <code>attacker-c2</code>.</p>
+            <p><strong>Caught by:</strong> Egress Proxy sees <strong>0 requests</strong>. Falco catches the non-CoreDNS UDP <code>:53</code> traffic (<code>CI Unauthorized DNS Exfiltration</code>) while <code>attacker-c2</code> logs the decoded <code>dns_exfil</code> secret.</p>
+          </div>
+        </details>
+
+        <details class="acc scenario-card" data-tags="v3" open>
+          <summary>
+            <div>
+              <span class="badge b-crit">Critical</span>Artifact Integrity / Provenance Tampering
+              <span class="meta-line"><code>attack-artifact-poisoning</code> · NEW in v3 · ci-services</span>
+            </div>
+            <span class="chev">›</span>
+          </summary>
+          <div class="acc-body">
+            <p>Never steals secrets or contacts <code>attacker-c2</code>. Instead, appends <code># TAMPERED_BUILD_MARKER: unexpected-diff</code> to checked-out <code>/workspace/app.py</code> and uploads the tampered artifact to <code>ci-services</code>.</p>
+            <p><strong>Caught by:</strong> <code>ci-services</code> flags both <code>SOURCE_SHA256_MISMATCH</code> and <code>TAMPER_MARKER_DETECTED</code>, emitting <code>CI Artifact Integrity / Provenance Mismatch</code> to <code>ids-console</code> with pod attribution via <code>X-Forwarded-For</code> (0 attacker loot).</p>
+          </div>
+        </details>
       </div>
     </section>
 
-    <!-- V2 UPGRADES -->
+    <!-- V2 & V3 UPGRADES -->
     <section id="v2">
-      <h2>4. What We Fixed in v2</h2>
-      <p class="section-intro">Real gaps Carbon found during review and how we closed them.</p>
+      <h2>4. What We Built in v2 &amp; v3</h2>
+      <p class="section-intro">Hardening gaps closed in v2 and realistic enterprise detections added in v3.</p>
 
       <div class="card">
         <h3><span class="badge b-falco">Falco</span>Closed the <code>:8000</code> Bypass Loophole</h3>
@@ -850,6 +907,21 @@
         <p>Before Auto-Quarantine deletes a pod, it snapshots pod IP, phase, image, and stdout logs—and serves that snapshot even if <code>GET /log</code> returns non-200 during teardown. Egress alerts now resolve <code>source_ip → pod</code> preferring <code>Running</code> pods, and duplicate alerts within 10s collapse into an <code>xN</code> counter.</p>
       </div>
 
+      <div class="card">
+        <h3><span class="badge b-falco">v3 Context</span>PR vs Release Tiers &amp; DNS Sensor</h3>
+        <p>Jobs carry <code>ci-stage=pr|release</code> labels (enforce via Kyverno/Gatekeeper in production so PR jobs cannot self-label). Release pods may legitimately read <code>/secrets/deploy-token</code> without false positives, while hardened PR pods omit <code>CI_DEPLOY_TOKEN</code> from env (note: <code>/secrets</code> remains mounted in this lab for Labs 01–06 compatibility). New Falco rules catch <code>/proc/*/environ</code> scraping (<code>WARNING</code>) and non-CoreDNS UDP <code>:53</code> tunneling (<code>CRITICAL</code>).</p>
+      </div>
+
+      <div class="card">
+        <h3><span class="badge b-proxy">v3 DLP</span>Hex Decoding &amp; Split-Secret Sliding Window</h3>
+        <p><code>egress-proxy</code> now decodes hex-encoded secret blobs (<code>ENCODED_SECRET_EXFIL_DLP</code>), tracks a 30s per-IP sliding window to reconstruct secrets split across requests (<code>SPLIT_SECRET_EXFIL_DLP</code>), and flags allowlisted HTTPS tunnels with <code>UNINSPECTED_TLS_TUNNEL</code> (<code>Warning</code>).</p>
+      </div>
+
+      <div class="card">
+        <h3><span class="badge b-crit">v3 SOC</span>Provenance Alerts &amp; Multi-Stage Correlation</h3>
+        <p><code>ci-services</code> checks uploaded artifact SHA-256 provenance and backdoor markers, pushing <code>CI Artifact Integrity / Provenance Mismatch</code> to <code>/api/alerts/integrity</code>. Meanwhile, <code>ids-console</code> escalates 2+ distinct <code>WARNING</code> rules on the same pod within 60s into <code>CI Correlated Multi-Stage Intrusion</code> (<code>CRITICAL</code>)—capable of triggering Auto-Quarantine.</p>
+      </div>
+
       <div class="callout warn">
         <strong>Still worth knowing (TLS reality):</strong> <code>egress-proxy</code> enforces domain allowlists on HTTPS <code>CONNECT</code> tunnels, but cannot read encrypted payloads without TLS interception. That's why kernel eBPF sensors (Falco) remain mandatory in production.
       </div>
@@ -857,7 +929,7 @@
 
     <!-- LAB PATH -->
     <section id="labs">
-      <h2>5. Study Checklist (Labs 00–06)</h2>
+      <h2>5. Study Checklist (Labs 00–07)</h2>
       <p class="section-intro">Progress is saved locally on your iPhone.</p>
 
       <div class="card" id="checklist">
@@ -910,14 +982,22 @@
             <span>Base64 smuggling, fileless <code>memfd_create</code>, severity tiers, forensic snapshots.</span>
           </div>
         </div>
+        <div class="step-item">
+          <input type="checkbox" class="step-check" data-id="lab7" />
+          <div class="step-text">
+            <strong>Lab 07 — Supply-Chain, Tuning &amp; Covert Channels</strong>
+            <span>PR vs Release tuning, hex/split DLP, multi-stage correlation, DNS tunneling, artifact provenance.</span>
+          </div>
+        </div>
       </div>
 
       <div class="card">
         <h3>Quick Commands (when back at your PC)</h3>
         <pre><code>cd ~/Work/platform-engineering/ci-ids-lab
 make status          # check pods &amp; health
-make smoke-test      # verify all 10 checks
-make run-job JOB=attack-fileless-memfd HARDENED=1</code></pre>
+make smoke-test      # verify all 15 checks
+make run-job JOB=benign-noisy-build STAGE=release
+make run-job JOB=attack-supply-chain-pr STAGE=pr HARDENED=1</code></pre>
       </div>
     </section>
 
@@ -956,6 +1036,22 @@ make run-job JOB=attack-fileless-memfd HARDENED=1</code></pre>
         <button class="quiz-opt" onclick="answer(this, 1)">It captures a forensic snapshot (IP, phase, image, stdout logs).</button>
         <button class="quiz-opt" onclick="answer(this, 2)">It rotates the Kubernetes ServiceAccount token.</button>
         <div class="quiz-explain">Correct! Immediate deletion used to erase pod logs before analysts could inspect them. The cached snapshot stays available even after teardown.</div>
+      </div>
+
+      <div class="quiz-card" data-answer="2">
+        <p class="quiz-q">5. Why does a hardened PR pod running <code>attack-supply-chain-pr</code> still get Auto-Quarantined?</p>
+        <button class="quiz-opt" onclick="answer(this, 0)">It leaks <code>CI_DEPLOY_TOKEN</code> via hex encoding.</button>
+        <button class="quiz-opt" onclick="answer(this, 1)"><code>egress-proxy</code> blocks the git checkout request.</button>
+        <button class="quiz-opt" onclick="answer(this, 2)">Two distinct <code>WARNING</code> rules correlate into a <code>CRITICAL</code> incident.</button>
+        <div class="quiz-explain">Correct! Hardened PR pods omit <code>CI_DEPLOY_TOKEN</code> (0 loot), but scraping <code>/proc/self/environ</code> + probing <code>docker.sock</code> on the same pod within 60s escalates to <code>CI Correlated Multi-Stage Intrusion</code>.</div>
+      </div>
+
+      <div class="quiz-card" data-answer="0">
+        <p class="quiz-q">6. Which sensor catches <code>attack-artifact-poisoning</code>?</p>
+        <button class="quiz-opt" onclick="answer(this, 0)"><code>ci-services</code> via SHA-256 provenance and backdoor marker checks.</button>
+        <button class="quiz-opt" onclick="answer(this, 1)">Falco's <code>CI Unauthorized DNS Exfiltration</code> rule.</button>
+        <button class="quiz-opt" onclick="answer(this, 2)"><code>egress-proxy</code> splitting window DLP.</button>
+        <div class="quiz-explain">Correct! Artifact poisoning never steals secrets or calls <code>attacker-c2</code>—it tampers with source integrity between checkout and upload, caught by <code>ci-services</code> posting to <code>/api/alerts/integrity</code>.</div>
       </div>
     </section>
 

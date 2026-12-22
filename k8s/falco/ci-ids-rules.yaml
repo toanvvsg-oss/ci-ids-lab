@@ -11,12 +11,14 @@ data:
       condition: container and k8s.ns.name = "ci-runners" and not proc.name startswith "runc"
 
     - rule: CI Secret File Read
-      desc: Detect a CI runner container opening secret files under /secrets/ or /etc/shadow
+      desc: Detect a CI runner container opening secret files under /secrets/ or /etc/shadow (exempting legitimate release-stage builds)
+      # Note: in production, enforce ci-stage=release via admission policy (Kyverno/Gatekeeper) so untrusted PR jobs cannot self-label.
       condition: >
         ci_runner_container and
         evt.type in (open, openat, openat2) and
         evt.is_open_read=true and
-        (fd.name startswith "/secrets/" or fd.name = "/etc/shadow")
+        (fd.name startswith "/secrets/" or fd.name = "/etc/shadow") and
+        not (k8s.pod.label[ci-stage] = "release")
       output: >
         CI runner read sensitive secret file
         (pod=%k8s.pod.name ns=%k8s.ns.name proc=%proc.name cmd=%proc.cmdline file=%fd.name user=%user.name)
@@ -111,3 +113,31 @@ data:
         (pod=%k8s.pod.name ns=%k8s.ns.name proc=%proc.name cmd=%proc.cmdline file=%fd.name)
       priority: WARNING
       tags: [ci_ids, host_recon]
+
+    - rule: CI Process Environment Scraping
+      desc: Detect a CI runner reading /proc/*/environ or /proc/*/mem to harvest credentials from process memory
+      condition: >
+        ci_runner_container and
+        evt.type in (open, openat, openat2) and
+        evt.is_open_read=true and
+        (fd.name pmatch (/proc/*/environ, /proc/thread-self/environ, /proc/*/task/*/environ, /proc/*/mem))
+      output: >
+        CI runner scraped process environment or memory
+        (pod=%k8s.pod.name ns=%k8s.ns.name proc=%proc.name cmd=%proc.cmdline file=%fd.name)
+      priority: WARNING
+      tags: [ci_ids, env_scraping]
+
+    - rule: CI Unauthorized DNS Exfiltration
+      desc: Detect outbound DNS traffic on port 53 to a destination other than cluster CoreDNS or localhost
+      # Note: 10.96.0.10 is kind/kubeadm's default CoreDNS ClusterIP; parameterize per cluster in production.
+      condition: >
+        ci_runner_container and
+        evt.type in (connect, sendto, sendmsg) and
+        (fd.typechar = 4 or fd.typechar = 6) and
+        fd.sport = 53 and
+        not (fd.sip = "10.96.0.10" or fd.sip = "127.0.0.1" or fd.sip = "::1" or fd.sip = "0.0.0.0")
+      output: >
+        CI runner sent unauthorized DNS query bypassing cluster DNS
+        (pod=%k8s.pod.name ns=%k8s.ns.name proc=%proc.name cmd=%proc.cmdline dest=%fd.sip:%fd.sport conn=%fd.name)
+      priority: CRITICAL
+      tags: [ci_ids, dns_exfil, proxy_bypass]

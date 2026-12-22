@@ -7,6 +7,7 @@ KUBECTL := $(shell kubectl version --client >/dev/null 2>&1 && echo kubectl || e
 
 JOB      ?= benign-build
 HARDENED ?= 0
+STAGE    ?= pr
 
 .DEFAULT_GOAL := help
 
@@ -97,8 +98,8 @@ logs-proxy: ## Stream logs from the Egress Proxy sensor
 logs-console: ## Stream logs from the IDS Console
 	@$(KUBECTL) --context "$(KUBE_CONTEXT)" -n ci-ids logs -l app=ids-console -f --tail=100
 
-run-job: ## Launch a CI runner scenario (JOB=benign-build|attack-secret-exfil|attack-reverse-shell|attack-dropper-exec|attack-k8s-recon|attack-obfuscated-exfil|attack-fileless-memfd HARDENED=0|1)
-	@python3 -c 'import json,sys,urllib.request; hard=(sys.argv[2] in ("1","true","True")); req=urllib.request.Request("http://localhost:8180/api/jobs/run", data=json.dumps({"scenario":sys.argv[1],"hardened":hard}).encode(), headers={"Content-Type":"application/json"}, method="POST"); print(urllib.request.urlopen(req, timeout=15).read().decode())' "$(JOB)" "$(HARDENED)"
+run-job: ## Launch a CI runner scenario (JOB=benign-build|benign-noisy-build|attack-secret-exfil|attack-reverse-shell|attack-dropper-exec|attack-k8s-recon|attack-obfuscated-exfil|attack-fileless-memfd|attack-supply-chain-pr|attack-dns-exfil|attack-artifact-poisoning HARDENED=0|1 STAGE=pr|release)
+	@python3 -c 'import json,sys,urllib.request; hard=(sys.argv[2] in ("1","true","True")); req=urllib.request.Request("http://localhost:8180/api/jobs/run", data=json.dumps({"scenario":sys.argv[1],"hardened":hard,"stage":sys.argv[3]}).encode(), headers={"Content-Type":"application/json"}, method="POST"); print(urllib.request.urlopen(req, timeout=15).read().decode())' "$(JOB)" "$(HARDENED)" "$(STAGE)"
 
 alerts: ## Fetch and pretty-print CI-filtered alerts from IDS Console
 	@curl -sf "http://localhost:8180/api/alerts?ci_only=true&limit=20" | python3 -m json.tool
